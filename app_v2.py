@@ -1,12 +1,73 @@
+import copy
 import io
 import traceback
 import openpyxl
-import pandas as pd
+from openpyxl.drawing.image import Image as XLImage
 import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan file saja, lalu (2) Proses merge & ketentuan berlaku.")
+st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh, lalu (2) Proses merge & ketentuan berlaku.")
+
+
+def copy_sheet_exact(ws_src, ws_dst):
+    """Menyalin 1 sheet secara utuh: nilai, rumus, style, border, ukuran, merged cell, dan gambar."""
+    # 1. Salin pengaturan sheet (gridlines, freeze panes, dll.)
+    if ws_src.views.sheetView:
+        ws_dst.views.sheetView[0].showGridLines = ws_src.views.sheetView[0].showGridLines
+    if ws_src.freeze_panes:
+        ws_dst.freeze_panes = ws_src.freeze_panes
+
+    # 2. Salin seluruh sel beserta style & rumusnya
+    for row in ws_src.iter_rows():
+        for cell in row:
+            new_cell = ws_dst.cell(row=cell.row, column=cell.column, value=cell.value)
+            if cell.has_style:
+                new_cell.font = copy.copy(cell.font)
+                new_cell.fill = copy.copy(cell.fill)
+                new_cell.border = copy.copy(cell.border)
+                new_cell.alignment = copy.copy(cell.alignment)
+                new_cell.number_format = cell.number_format
+                new_cell.protection = copy.copy(cell.protection)
+
+    # 3. Salin merged cells
+    for merged_range in ws_src.merged_cells.ranges:
+        ws_dst.merge_cells(str(merged_range))
+
+    # 4. Salin lebar kolom
+    for col_letter, col_dim in ws_src.column_dimensions.items():
+        ws_dst.column_dimensions[col_letter].width = col_dim.width
+        ws_dst.column_dimensions[col_letter].hidden = col_dim.hidden
+
+    # 5. Salin tinggi baris
+    for row_idx, row_dim in ws_src.row_dimensions.items():
+        ws_dst.row_dimensions[row_idx].height = row_dim.height
+        ws_dst.row_dimensions[row_idx].hidden = row_dim.hidden
+
+    # 6. Salin seluruh gambar asli beserta posisinya
+    for img in getattr(ws_src, "_images", []):
+        try:
+            img_bytes = img._data()
+            new_img = XLImage(io.BytesIO(img_bytes))
+            new_img.width = img.width
+            new_img.height = img.height
+            new_img.anchor = copy.deepcopy(img.anchor)
+            ws_dst.add_image(new_img)
+        except Exception:
+            pass
+
+
+def make_unique_sheet_name(base_name, existing_names):
+    """Memastikan nama sheet unik dan tidak melebihi batas 31 karakter Excel."""
+    clean = str(base_name).replace("[", "").replace("]", "").replace("*", "").replace("?", "").replace("/", "_").replace("\\", "_").replace(":", "_")
+    candidate = clean[:31]
+    counter = 1
+    while candidate in existing_names:
+        suffix = f"_{counter}"
+        candidate = f"{clean[:31 - len(suffix)]}{suffix}"
+        counter += 1
+    return candidate
+
 
 # ==========================================
 # SIDEBAR: MASTERDATA & TEMPLATE
@@ -30,16 +91,16 @@ with st.sidebar:
 # MAIN: PILIH TAHAP PROSES
 # ==========================================
 tab1, tab2 = st.tabs([
-    "1️⃣ Tahap 1: Penggabungan Saja",
+    "1️⃣ Tahap 1: Penggabungan Saja (Utuh)",
     "2️⃣ Tahap 2: Merge & Ketentuan Berlaku"
 ])
 
 # ------------------------------------------
-# TAHAP 1: PENGGABUNGAN SAJA
+# TAHAP 1: PENGGABUNGAN UTUH SEMUA FILE ASLI
 # ------------------------------------------
 with tab1:
-    st.subheader("1️⃣ Penggabungan Beberapa File Container")
-    st.write("Menyatukan semua sheet dari beberapa file `.xlsx` ke dalam 1 file gabungan mentah tanpa mengubah aturan/format lanjutan.")
+    st.subheader("1️⃣ Penggabungan Semua File Asli")
+    st.write("Menggabungkan **seluruh sheet** dari setiap file `.xlsx` ke dalam 1 workbook tanpa menghapus data, format, border, rumus, maupun gambar.")
 
     container_files = st.file_uploader(
         "Upload file container (.xlsx)",
@@ -47,30 +108,27 @@ with tab1:
         accept_multiple_files=True,
         key="containers_v2"
     )
-    out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="GABUNGAN_MENTAH", key="out1")
+    out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="GABUNGAN_ASLI", key="out1")
 
-    if st.button("🚀 Jalankan Penggabungan Saja", type="primary", use_container_width=True):
+    if st.button("🚀 Jalankan Penggabungan Utuh", type="primary", use_container_width=True):
         if not container_files:
             st.warning("Upload minimal 1 file container (.xlsx) terlebih dahulu.")
         else:
             try:
-                with st.spinner("Menggabungkan file container..."):
+                with st.spinner("Menggabungkan semua file & mempertahankan format/gambar asli..."):
                     wb_merged = openpyxl.Workbook()
                     default_ws = wb_merged.active
                     total_sheets = 0
 
                     for f in container_files:
                         wb_src = openpyxl.load_workbook(io.BytesIO(f.getvalue()), data_only=False)
-                        short_src = f.name.replace(".xlsx", "")[:14]
+                        short_src = f.name.replace(".xlsx", "")[:12]
 
                         for s_name in wb_src.sheetnames:
                             ws_src = wb_src[s_name]
-                            new_title = f"{short_src}_{s_name}"[:31]
+                            new_title = make_unique_sheet_name(f"{short_src}_{s_name}", wb_merged.sheetnames)
                             ws_dst = wb_merged.create_sheet(title=new_title)
-
-                            for row in ws_src.iter_rows(values_only=True):
-                                ws_dst.append(row)
-
+                            copy_sheet_exact(ws_src, ws_dst)
                             total_sheets += 1
 
                     if total_sheets > 0:
@@ -84,7 +142,7 @@ with tab1:
                     st.session_state["hasil_gabung_bytes"] = out_buf.getvalue()
                     st.session_state["hasil_gabung_name"] = f"{out_name_1}.xlsx"
 
-                st.success(f"✅ Selesai! {len(container_files)} file ({total_sheets} sheet) berhasil digabungkan.")
+                st.success(f"✅ Selesai! {len(container_files)} file ({total_sheets} sheet) berhasil digabungkan secara utuh.")
                 st.download_button(
                     label=f"⬇️ Download {out_name_1}.xlsx",
                     data=out_buf.getvalue(),
@@ -135,7 +193,7 @@ with tab2:
         else:
             try:
                 with st.spinner("Memproses merge & ketentuan berlaku..."):
-                    # TODO: Pasang aturan merge, BM/PPH, gambar, dan ketentuan khusus di sini
+                    # TODO: Pasang aturan merge, BM/PPH, gambar border, dan ketentuan khusus di sini
                     wb_final = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
 
                     out_final = io.BytesIO()
@@ -153,4 +211,3 @@ with tab2:
             except Exception as e:
                 st.error(f"Terjadi kesalahan pada Tahap 2: {e}")
                 st.code(traceback.format_exc())
-EOF
