@@ -1,4 +1,3 @@
-cat << 'EOF' > ~/Documents/app_v2.py
 import io
 import traceback
 import openpyxl
