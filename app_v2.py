@@ -1,65 +1,90 @@
 import copy
 import io
+import re
 import traceback
 import openpyxl
 from openpyxl.drawing.image import Image as XLImage
+from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor, AnchorMarker
+from openpyxl.utils import get_column_letter
 import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh, lalu (2) Proses merge & ketentuan berlaku.")
+st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + TOTAL gabungan, lalu (2) Proses merge & ketentuan berlaku.")
+
+
+def copy_cell_exact(src_cell, dst_cell):
+    """Menyalin isi dan seluruh style satu sel."""
+    dst_cell.value = src_cell.value
+    if src_cell.has_style:
+        dst_cell.font = copy.copy(src_cell.font)
+        dst_cell.fill = copy.copy(src_cell.fill)
+        dst_cell.border = copy.copy(src_cell.border)
+        dst_cell.alignment = copy.copy(src_cell.alignment)
+        dst_cell.number_format = src_cell.number_format
+        dst_cell.protection = copy.copy(src_cell.protection)
+
+
+def copy_image_with_row_offset(img, row_offset=0):
+    """Menyalin gambar openpyxl dengan menggeser posisi baris sesuai row_offset."""
+    img_bytes = img._data()
+    new_img = XLImage(io.BytesIO(img_bytes))
+    new_img.width = img.width
+    new_img.height = img.height
+
+    anchor = copy.deepcopy(img.anchor)
+    if row_offset != 0:
+        if isinstance(anchor, OneCellAnchor):
+            anchor._from.row += row_offset
+        elif isinstance(anchor, TwoCellAnchor):
+            anchor._from.row += row_offset
+            anchor.to.row += row_offset
+    new_img.anchor = anchor
+    return new_img
 
 
 def copy_sheet_exact(ws_src, ws_dst):
     """Menyalin 1 sheet secara utuh: nilai, rumus, style, border, ukuran, merged cell, dan gambar."""
-    # 1. Salin pengaturan sheet (gridlines, freeze panes, dll.)
     if ws_src.views.sheetView:
         ws_dst.views.sheetView[0].showGridLines = ws_src.views.sheetView[0].showGridLines
     if ws_src.freeze_panes:
         ws_dst.freeze_panes = ws_src.freeze_panes
 
-    # 2. Salin seluruh sel beserta style & rumusnya
     for row in ws_src.iter_rows():
         for cell in row:
-            new_cell = ws_dst.cell(row=cell.row, column=cell.column, value=cell.value)
-            if cell.has_style:
-                new_cell.font = copy.copy(cell.font)
-                new_cell.fill = copy.copy(cell.fill)
-                new_cell.border = copy.copy(cell.border)
-                new_cell.alignment = copy.copy(cell.alignment)
-                new_cell.number_format = cell.number_format
-                new_cell.protection = copy.copy(cell.protection)
+            copy_cell_exact(cell, ws_dst.cell(row=cell.row, column=cell.column))
 
-    # 3. Salin merged cells
     for merged_range in ws_src.merged_cells.ranges:
         ws_dst.merge_cells(str(merged_range))
 
-    # 4. Salin lebar kolom
     for col_letter, col_dim in ws_src.column_dimensions.items():
         ws_dst.column_dimensions[col_letter].width = col_dim.width
         ws_dst.column_dimensions[col_letter].hidden = col_dim.hidden
 
-    # 5. Salin tinggi baris
     for row_idx, row_dim in ws_src.row_dimensions.items():
         ws_dst.row_dimensions[row_idx].height = row_dim.height
         ws_dst.row_dimensions[row_idx].hidden = row_dim.hidden
 
-    # 6. Salin seluruh gambar asli beserta posisinya
     for img in getattr(ws_src, "_images", []):
         try:
-            img_bytes = img._data()
-            new_img = XLImage(io.BytesIO(img_bytes))
-            new_img.width = img.width
-            new_img.height = img.height
-            new_img.anchor = copy.deepcopy(img.anchor)
-            ws_dst.add_image(new_img)
+            ws_dst.add_image(copy_image_with_row_offset(img, row_offset=0))
         except Exception:
             pass
 
 
+def find_total_row(ws):
+    """Mencari nomor baris yang berisi teks 'TOTAL'."""
+    for r in range(ws.max_row, 0, -1):
+        for c in range(1, min(ws.max_column + 1, 15)):
+            val = ws.cell(r, c).value
+            if isinstance(val, str) and val.strip().upper() == "TOTAL":
+                return r
+    return None
+
+
 def make_unique_sheet_name(base_name, existing_names):
-    """Memastikan nama sheet unik dan tidak melebihi batas 31 karakter Excel."""
-    clean = str(base_name).replace("[", "").replace("]", "").replace("*", "").replace("?", "").replace("/", "_").replace("\\", "_").replace(":", "_")
+    """Memastikan nama sheet unik dan maksimal 31 karakter."""
+    clean = re.sub(r'[\[\]\*\?/\\:]', '_', str(base_name)).strip()
     candidate = clean[:31]
     counter = 1
     while candidate in existing_names:
@@ -67,6 +92,149 @@ def make_unique_sheet_name(base_name, existing_names):
         candidate = f"{clean[:31 - len(suffix)]}{suffix}"
         counter += 1
     return candidate
+
+
+def extract_suffix_label(filename, fallback_idx):
+    """Mengambil akhiran huruf/label seperti A, B dari nama file (contoh: MAHEERA343A -> A)."""
+    stem = filename.replace(".xlsx", "").replace(" test", "").replace(" Test", "").strip()
+    m = re.search(r'([A-Za-z])$', stem)
+    return m.group(1).upper() if m else chr(65 + fallback_idx)
+
+
+def build_combined_ab_workbook(container_files):
+    """
+    Membuat workbook gabungan persis seperti format MAHEERA343AB:
+    - Sheet asli masing-masing file (A, B, ...)
+    - 1 sheet gabungan (AB / dst.) berisi header, seluruh baris data + gambar,
+      1 baris TOTAL =SUM(awal:akhir), dan seluruh footer (VESSEL/Shipping number).
+    """
+    wb_out = openpyxl.Workbook()
+    default_ws = wb_out.active
+
+    parsed_sheets = []
+    suffixes = []
+
+    for idx, f in enumerate(container_files):
+        wb_src = openpyxl.load_workbook(io.BytesIO(f.getvalue()), data_only=False)
+        suffix = extract_suffix_label(f.name, idx)
+        suffixes.append(suffix)
+
+        for s_name in wb_src.sheetnames:
+            ws_src = wb_src[s_name]
+            base_clean = s_name.strip()
+            new_name = make_unique_sheet_name(f"{base_clean}{suffix}", wb_out.sheetnames)
+            ws_copy = wb_out.create_sheet(title=new_name)
+            copy_sheet_exact(ws_src, ws_copy)
+            parsed_sheets.append((f.name, suffix, base_clean, ws_src))
+
+    if not parsed_sheets:
+        raise ValueError("Tidak ada sheet yang bisa dibaca dari file yang diunggah.")
+
+    # Nama sheet gabungan: mis. PIPL货运专用AB
+    first_base = parsed_sheets[0][2]
+    combined_title = make_unique_sheet_name(f"{first_base}{''.join(suffixes)}", wb_out.sheetnames)
+    ws_ab = wb_out.create_sheet(title=combined_title)
+
+    # Salin lebar kolom & pengaturan tampilan dari sheet pertama
+    ws_first = parsed_sheets[0][3]
+    if ws_first.views.sheetView:
+        ws_ab.views.sheetView[0].showGridLines = ws_first.views.sheetView[0].showGridLines
+    if ws_first.freeze_panes:
+        ws_ab.freeze_panes = ws_first.freeze_panes
+    for col_letter, col_dim in ws_first.column_dimensions.items():
+        ws_ab.column_dimensions[col_letter].width = col_dim.width
+        ws_ab.column_dimensions[col_letter].hidden = col_dim.hidden
+
+    # 1. Salin header baris 1–2 dari sheet pertama
+    header_rows = 2
+    max_col = max(ws.max_column for _, _, _, ws in parsed_sheets)
+    for r in range(1, header_rows + 1):
+        if r in ws_first.row_dimensions:
+            ws_ab.row_dimensions[r].height = ws_first.row_dimensions[r].height
+        for c in range(1, max_col + 1):
+            copy_cell_exact(ws_first.cell(r, c), ws_ab.cell(r, c))
+
+    # 2. Tumpuk seluruh baris data + gambar dari semua file
+    dst_row = header_rows + 1
+    total_cols_to_sum = set()
+    ref_total_ws = None
+    ref_total_row = None
+    footer_blocks = []
+    total_images = 0
+
+    for _, _, _, ws_src in parsed_sheets:
+        t_row = find_total_row(ws_src)
+        data_end = (t_row - 1) if t_row else ws_src.max_row
+
+        if t_row:
+            if ref_total_ws is None:
+                ref_total_ws = ws_src
+                ref_total_row = t_row
+            for c in range(1, ws_src.max_column + 1):
+                val = ws_src.cell(t_row, c).value
+                if isinstance(val, str) and val.strip().upper().startswith("=SUM("):
+                    total_cols_to_sum.add(c)
+                elif isinstance(val, (int, float)):
+                    total_cols_to_sum.add(c)
+
+            # Simpan blok footer di bawah baris TOTAL
+            if t_row < ws_src.max_row:
+                footer_blocks.append((ws_src, t_row + 1, ws_src.max_row))
+
+        row_offset = dst_row - (header_rows + 1)
+
+        # Salin baris data
+        for r in range(header_rows + 1, data_end + 1):
+            if r in ws_src.row_dimensions:
+                ws_ab.row_dimensions[dst_row].height = ws_src.row_dimensions[r].height
+            for c in range(1, ws_src.max_column + 1):
+                copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
+            dst_row += 1
+
+        # Salin gambar yang berada di area data dengan menggeser posisi baris
+        for img in getattr(ws_src, "_images", []):
+            try:
+                img_row_0 = img.anchor._from.row
+                # Pastikan hanya gambar di area baris data yang digeser
+                if header_rows <= img_row_0 < data_end:
+                    ws_ab.add_image(copy_image_with_row_offset(img, row_offset=row_offset))
+                    total_images += 1
+            except Exception:
+                pass
+
+    last_data_row = dst_row - 1
+
+    # 3. Buat 1 baris TOTAL yang menjumlahkan seluruh data A + B
+    if ref_total_ws is not None and ref_total_row is not None:
+        if ref_total_row in ref_total_ws.row_dimensions:
+            ws_ab.row_dimensions[dst_row].height = ref_total_ws.row_dimensions[ref_total_row].height
+        for c in range(1, max_col + 1):
+            src_cell = ref_total_ws.cell(ref_total_row, c)
+            dst_cell = ws_ab.cell(dst_row, c)
+            copy_cell_exact(src_cell, dst_cell)
+            if c in total_cols_to_sum and last_data_row >= (header_rows + 1):
+                col_ltr = get_column_letter(c)
+                dst_cell.value = f"=SUM({col_ltr}{header_rows + 1}:{col_ltr}{last_data_row})"
+        dst_row += 1
+
+    # 4. Tumpuk footer (VESSEL / SO / CONTAINER / SEAL / Shipping number) dari A lalu B
+    for ws_src, f_start, f_end in footer_blocks:
+        for r in range(f_start, f_end + 1):
+            # Lewati baris benar-benar kosong di akhir
+            if all(ws_src.cell(r, c).value is None for c in range(1, ws_src.max_column + 1)):
+                continue
+            if r in ws_src.row_dimensions:
+                ws_ab.row_dimensions[dst_row].height = ws_src.row_dimensions[r].height
+            for c in range(1, ws_src.max_column + 1):
+                copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
+            dst_row += 1
+
+    wb_out.remove(default_ws)
+
+    out_buf = io.BytesIO()
+    wb_out.save(out_buf)
+    out_buf.seek(0)
+    return out_buf, combined_title, last_data_row - header_rows, total_images
 
 
 # ==========================================
@@ -91,58 +259,40 @@ with st.sidebar:
 # MAIN: PILIH TAHAP PROSES
 # ==========================================
 tab1, tab2 = st.tabs([
-    "1️⃣ Tahap 1: Penggabungan Saja (Utuh)",
+    "1️⃣ Tahap 1: Penggabungan Saja (Format AB)",
     "2️⃣ Tahap 2: Merge & Ketentuan Berlaku"
 ])
 
-# ------------------------------------------
-# TAHAP 1: PENGGABUNGAN UTUH SEMUA FILE ASLI
-# ------------------------------------------
 with tab1:
-    st.subheader("1️⃣ Penggabungan Semua File Asli")
-    st.write("Menggabungkan **seluruh sheet** dari setiap file `.xlsx` ke dalam 1 workbook tanpa menghapus data, format, border, rumus, maupun gambar.")
+    st.subheader("1️⃣ Penggabungan File A & B Menjadi 1 Doc (Format AB)")
+    st.write(
+        "Menyimpan sheet asli masing-masing file secara utuh tanpa ada yang dihapus, "
+        "lalu membuat **1 sheet gabungan (`...AB`)** dengan gambar tetap di barisnya, "
+        "**TOTAL otomatis dijumlahkan semua (A + B)**, dan footer keduanya di bawah."
+    )
 
     container_files = st.file_uploader(
-        "Upload file container (.xlsx)",
+        "Upload file container (.xlsx) — urutkan A lalu B",
         type=["xlsx"],
         accept_multiple_files=True,
         key="containers_v2"
     )
-    out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="GABUNGAN_ASLI", key="out1")
+    out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="MAHEERA343AB_GABUNGAN", key="out1")
 
-    if st.button("🚀 Jalankan Penggabungan Utuh", type="primary", use_container_width=True):
-        if not container_files:
-            st.warning("Upload minimal 1 file container (.xlsx) terlebih dahulu.")
+    if st.button("🚀 Jalankan Penggabungan AB", type="primary", use_container_width=True):
+        if len(container_files) < 2:
+            st.warning("Upload minimal 2 file (.xlsx), misalnya file A dan file B.")
         else:
             try:
-                with st.spinner("Menggabungkan semua file & mempertahankan format/gambar asli..."):
-                    wb_merged = openpyxl.Workbook()
-                    default_ws = wb_merged.active
-                    total_sheets = 0
-
-                    for f in container_files:
-                        wb_src = openpyxl.load_workbook(io.BytesIO(f.getvalue()), data_only=False)
-                        short_src = f.name.replace(".xlsx", "")[:12]
-
-                        for s_name in wb_src.sheetnames:
-                            ws_src = wb_src[s_name]
-                            new_title = make_unique_sheet_name(f"{short_src}_{s_name}", wb_merged.sheetnames)
-                            ws_dst = wb_merged.create_sheet(title=new_title)
-                            copy_sheet_exact(ws_src, ws_dst)
-                            total_sheets += 1
-
-                    if total_sheets > 0:
-                        wb_merged.remove(default_ws)
-
-                    out_buf = io.BytesIO()
-                    wb_merged.save(out_buf)
-                    out_buf.seek(0)
-
-                    # Simpan ke session_state agar langsung bisa dipakai di Tahap 2
+                with st.spinner("Menggabungkan sheet asli, data, gambar, TOTAL, dan footer..."):
+                    out_buf, ab_name, total_rows, total_imgs = build_combined_ab_workbook(container_files)
                     st.session_state["hasil_gabung_bytes"] = out_buf.getvalue()
                     st.session_state["hasil_gabung_name"] = f"{out_name_1}.xlsx"
 
-                st.success(f"✅ Selesai! {len(container_files)} file ({total_sheets} sheet) berhasil digabungkan secara utuh.")
+                st.success(
+                    f"✅ Selesai! Sheet gabungan **{ab_name}** berhasil dibuat "
+                    f"({total_rows} baris data gabungan, {total_imgs} gambar, TOTAL otomatis `=SUM` A+B)."
+                )
                 st.download_button(
                     label=f"⬇️ Download {out_name_1}.xlsx",
                     data=out_buf.getvalue(),
@@ -154,9 +304,6 @@ with tab1:
                 st.error(f"Terjadi kesalahan saat penggabungan: {e}")
                 st.code(traceback.format_exc())
 
-# ------------------------------------------
-# TAHAP 2: MERGE & KETENTUAN BERLAKU
-# ------------------------------------------
 with tab2:
     st.subheader("2️⃣ Proses Merge & Ketentuan Berlaku")
     st.write("Ambil hasil dari **Tahap 1** (otomatis tersimpan) atau upload file gabungan secara manual, lalu terapkan aturan merge, BM/PPH, dan formatting.")
@@ -193,9 +340,7 @@ with tab2:
         else:
             try:
                 with st.spinner("Memproses merge & ketentuan berlaku..."):
-                    # TODO: Pasang aturan merge, BM/PPH, gambar border, dan ketentuan khusus di sini
                     wb_final = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
-
                     out_final = io.BytesIO()
                     wb_final.save(out_final)
                     out_final.seek(0)
