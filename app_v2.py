@@ -4,13 +4,13 @@ import re
 import traceback
 import openpyxl
 from openpyxl.drawing.image import Image as XLImage
-from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor, AnchorMarker
+from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor
 from openpyxl.utils import get_column_letter
 import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + TOTAL gabungan, lalu (2) Proses merge & ketentuan berlaku.")
+st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + urut A-B-C + TOTAL gabungan, lalu (2) Proses merge & ketentuan berlaku.")
 
 
 def copy_cell_exact(src_cell, dst_cell):
@@ -25,14 +25,28 @@ def copy_cell_exact(src_cell, dst_cell):
         dst_cell.protection = copy.copy(src_cell.protection)
 
 
-def copy_image_with_row_offset(img, row_offset=0):
-    """Menyalin gambar openpyxl dengan menggeser posisi baris sesuai row_offset."""
-    img_bytes = img._data()
-    new_img = XLImage(io.BytesIO(img_bytes))
-    new_img.width = img.width
-    new_img.height = img.height
+def extract_images_data(ws):
+    """Mengekstrak seluruh gambar 1 kali ke memori agar tidak gagal saat disalin dua kali."""
+    extracted = []
+    for img in getattr(ws, "_images", []):
+        img_bytes = img._data()
+        anchor_copy = copy.deepcopy(img.anchor)
+        extracted.append({
+            "bytes": img_bytes,
+            "width": img.width,
+            "height": img.height,
+            "anchor": anchor_copy,
+        })
+    return extracted
 
-    anchor = copy.deepcopy(img.anchor)
+
+def build_image_from_cache(img_info, row_offset=0):
+    """Membuat objek XLImage baru dari cache bytes dengan pergeseran baris."""
+    new_img = XLImage(io.BytesIO(img_info["bytes"]))
+    new_img.width = img_info["width"]
+    new_img.height = img_info["height"]
+
+    anchor = copy.deepcopy(img_info["anchor"])
     if row_offset != 0:
         if isinstance(anchor, OneCellAnchor):
             anchor._from.row += row_offset
@@ -43,7 +57,7 @@ def copy_image_with_row_offset(img, row_offset=0):
     return new_img
 
 
-def copy_sheet_exact(ws_src, ws_dst):
+def copy_sheet_exact(ws_src, ws_dst, cached_images):
     """Menyalin 1 sheet secara utuh: nilai, rumus, style, border, ukuran, merged cell, dan gambar."""
     if ws_src.views.sheetView:
         ws_dst.views.sheetView[0].showGridLines = ws_src.views.sheetView[0].showGridLines
@@ -65,11 +79,8 @@ def copy_sheet_exact(ws_src, ws_dst):
         ws_dst.row_dimensions[row_idx].height = row_dim.height
         ws_dst.row_dimensions[row_idx].hidden = row_dim.hidden
 
-    for img in getattr(ws_src, "_images", []):
-        try:
-            ws_dst.add_image(copy_image_with_row_offset(img, row_offset=0))
-        except Exception:
-            pass
+    for img_info in cached_images:
+        ws_dst.add_image(build_image_from_cache(img_info, row_offset=0))
 
 
 def find_total_row(ws):
@@ -95,47 +106,55 @@ def make_unique_sheet_name(base_name, existing_names):
 
 
 def extract_suffix_label(filename, fallback_idx):
-    """Mengambil akhiran huruf/label seperti A, B dari nama file (contoh: MAHEERA343A -> A)."""
-    stem = filename.replace(".xlsx", "").replace(" test", "").replace(" Test", "").strip()
+    """Mengambil akhiran huruf/label seperti A, B, C dari nama file (contoh: MAHEERA343A -> A)."""
+    stem = re.sub(r'\.xlsx$', '', filename, flags=re.IGNORECASE)
+    stem = re.sub(r'\s*(test|final|copy)\s*$', '', stem, flags=re.IGNORECASE).strip()
     m = re.search(r'([A-Za-z])$', stem)
     return m.group(1).upper() if m else chr(65 + fallback_idx)
 
 
 def build_combined_ab_workbook(container_files):
     """
-    Membuat workbook gabungan persis seperti format MAHEERA343AB:
-    - Sheet asli masing-masing file (A, B, ...)
-    - 1 sheet gabungan (AB / dst.) berisi header, seluruh baris data + gambar,
+    Membuat workbook gabungan terurut A, B, C, ...:
+    - Sheet asli masing-masing file (A, B, C, ...) lengkap dengan gambar.
+    - 1 sheet gabungan (AB / ABC / dst.) berisi header, seluruh baris data + gambar,
       1 baris TOTAL =SUM(awal:akhir), dan seluruh footer (VESSEL/Shipping number).
     """
+    # 1. Urutkan file otomatis berdasarkan label A, B, C, ... (meski di-upload tidak urut)
+    file_items = []
+    for idx, f in enumerate(container_files):
+        suffix = extract_suffix_label(f.name, idx)
+        file_items.append((suffix, f.name.lower(), f))
+    file_items.sort(key=lambda x: (x[0], x[1]))
+
     wb_out = openpyxl.Workbook()
     default_ws = wb_out.active
 
     parsed_sheets = []
     suffixes = []
 
-    for idx, f in enumerate(container_files):
+    for suffix, _, f in file_items:
         wb_src = openpyxl.load_workbook(io.BytesIO(f.getvalue()), data_only=False)
-        suffix = extract_suffix_label(f.name, idx)
         suffixes.append(suffix)
 
         for s_name in wb_src.sheetnames:
             ws_src = wb_src[s_name]
+            cached_images = extract_images_data(ws_src)
             base_clean = s_name.strip()
             new_name = make_unique_sheet_name(f"{base_clean}{suffix}", wb_out.sheetnames)
             ws_copy = wb_out.create_sheet(title=new_name)
-            copy_sheet_exact(ws_src, ws_copy)
-            parsed_sheets.append((f.name, suffix, base_clean, ws_src))
+            copy_sheet_exact(ws_src, ws_copy, cached_images)
+            parsed_sheets.append((f.name, suffix, base_clean, ws_src, cached_images))
 
     if not parsed_sheets:
         raise ValueError("Tidak ada sheet yang bisa dibaca dari file yang diunggah.")
 
-    # Nama sheet gabungan: mis. PIPL货运专用AB
+    # Nama sheet gabungan: mis. PIPL货运专用AB atau PIPL货运专用ABC
     first_base = parsed_sheets[0][2]
     combined_title = make_unique_sheet_name(f"{first_base}{''.join(suffixes)}", wb_out.sheetnames)
     ws_ab = wb_out.create_sheet(title=combined_title)
 
-    # Salin lebar kolom & pengaturan tampilan dari sheet pertama
+    # Salin lebar kolom & pengaturan tampilan dari sheet pertama (A)
     ws_first = parsed_sheets[0][3]
     if ws_first.views.sheetView:
         ws_ab.views.sheetView[0].showGridLines = ws_first.views.sheetView[0].showGridLines
@@ -145,16 +164,16 @@ def build_combined_ab_workbook(container_files):
         ws_ab.column_dimensions[col_letter].width = col_dim.width
         ws_ab.column_dimensions[col_letter].hidden = col_dim.hidden
 
-    # 1. Salin header baris 1–2 dari sheet pertama
+    # Salin header baris 1–2 dari sheet pertama (A)
     header_rows = 2
-    max_col = max(ws.max_column for _, _, _, ws in parsed_sheets)
+    max_col = max(ws.max_column for _, _, _, ws, _ in parsed_sheets)
     for r in range(1, header_rows + 1):
         if r in ws_first.row_dimensions:
             ws_ab.row_dimensions[r].height = ws_first.row_dimensions[r].height
         for c in range(1, max_col + 1):
             copy_cell_exact(ws_first.cell(r, c), ws_ab.cell(r, c))
 
-    # 2. Tumpuk seluruh baris data + gambar dari semua file
+    # Tumpuk seluruh baris data + gambar berurutan A -> B -> C ...
     dst_row = header_rows + 1
     total_cols_to_sum = set()
     ref_total_ws = None
@@ -162,7 +181,7 @@ def build_combined_ab_workbook(container_files):
     footer_blocks = []
     total_images = 0
 
-    for _, _, _, ws_src in parsed_sheets:
+    for _, _, _, ws_src, cached_images in parsed_sheets:
         t_row = find_total_row(ws_src)
         data_end = (t_row - 1) if t_row else ws_src.max_row
 
@@ -177,7 +196,6 @@ def build_combined_ab_workbook(container_files):
                 elif isinstance(val, (int, float)):
                     total_cols_to_sum.add(c)
 
-            # Simpan blok footer di bawah baris TOTAL
             if t_row < ws_src.max_row:
                 footer_blocks.append((ws_src, t_row + 1, ws_src.max_row))
 
@@ -191,20 +209,18 @@ def build_combined_ab_workbook(container_files):
                 copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
             dst_row += 1
 
-        # Salin gambar yang berada di area data dengan menggeser posisi baris
-        for img in getattr(ws_src, "_images", []):
-            try:
-                img_row_0 = img.anchor._from.row
-                # Pastikan hanya gambar di area baris data yang digeser
+        # Salin gambar dari cache ke sheet gabungan dengan row_offset
+        for img_info in cached_images:
+            anchor = img_info["anchor"]
+            if hasattr(anchor, "_from"):
+                img_row_0 = anchor._from.row
                 if header_rows <= img_row_0 < data_end:
-                    ws_ab.add_image(copy_image_with_row_offset(img, row_offset=row_offset))
+                    ws_ab.add_image(build_image_from_cache(img_info, row_offset=row_offset))
                     total_images += 1
-            except Exception:
-                pass
 
     last_data_row = dst_row - 1
 
-    # 3. Buat 1 baris TOTAL yang menjumlahkan seluruh data A + B
+    # 1 baris TOTAL yang menjumlahkan seluruh data (A + B + C ...)
     if ref_total_ws is not None and ref_total_row is not None:
         if ref_total_row in ref_total_ws.row_dimensions:
             ws_ab.row_dimensions[dst_row].height = ref_total_ws.row_dimensions[ref_total_row].height
@@ -217,10 +233,9 @@ def build_combined_ab_workbook(container_files):
                 dst_cell.value = f"=SUM({col_ltr}{header_rows + 1}:{col_ltr}{last_data_row})"
         dst_row += 1
 
-    # 4. Tumpuk footer (VESSEL / SO / CONTAINER / SEAL / Shipping number) dari A lalu B
+    # Tumpuk footer (VESSEL / SO / CONTAINER / SEAL / Shipping number) urut A -> B -> C ...
     for ws_src, f_start, f_end in footer_blocks:
         for r in range(f_start, f_end + 1):
-            # Lewati baris benar-benar kosong di akhir
             if all(ws_src.cell(r, c).value is None for c in range(1, ws_src.max_column + 1)):
                 continue
             if r in ws_src.row_dimensions:
@@ -234,7 +249,7 @@ def build_combined_ab_workbook(container_files):
     out_buf = io.BytesIO()
     wb_out.save(out_buf)
     out_buf.seek(0)
-    return out_buf, combined_title, last_data_row - header_rows, total_images
+    return out_buf, combined_title, last_data_row - header_rows, total_images, "".join(suffixes)
 
 
 # ==========================================
@@ -259,39 +274,39 @@ with st.sidebar:
 # MAIN: PILIH TAHAP PROSES
 # ==========================================
 tab1, tab2 = st.tabs([
-    "1️⃣ Tahap 1: Penggabungan Saja (Format AB)",
+    "1️⃣ Tahap 1: Penggabungan Saja (Urut A-B-C)",
     "2️⃣ Tahap 2: Merge & Ketentuan Berlaku"
 ])
 
 with tab1:
-    st.subheader("1️⃣ Penggabungan File A & B Menjadi 1 Doc (Format AB)")
+    st.subheader("1️⃣ Penggabungan File A, B, C, ... Menjadi 1 Doc")
     st.write(
-        "Menyimpan sheet asli masing-masing file secara utuh tanpa ada yang dihapus, "
-        "lalu membuat **1 sheet gabungan (`...AB`)** dengan gambar tetap di barisnya, "
-        "**TOTAL otomatis dijumlahkan semua (A + B)**, dan footer keduanya di bawah."
+        "Walaupun file di-upload tidak berurutan (misal B dulu baru A), sistem akan "
+        "**otomatis mengurutkan A → B → C**, menyimpan setiap sheet asli utuh, "
+        "dan membuat **1 sheet gabungan (`...AB` / `...ABC`)** lengkap dengan **seluruh gambar** dan **TOTAL `=SUM`** gabungan."
     )
 
     container_files = st.file_uploader(
-        "Upload file container (.xlsx) — urutkan A lalu B",
+        "Upload file container (.xlsx) — bisa 2 file (A, B) atau lebih (A, B, C, ...)",
         type=["xlsx"],
         accept_multiple_files=True,
         key="containers_v2"
     )
     out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="MAHEERA343AB_GABUNGAN", key="out1")
 
-    if st.button("🚀 Jalankan Penggabungan AB", type="primary", use_container_width=True):
+    if st.button("🚀 Jalankan Penggabungan", type="primary", use_container_width=True):
         if len(container_files) < 2:
             st.warning("Upload minimal 2 file (.xlsx), misalnya file A dan file B.")
         else:
             try:
-                with st.spinner("Menggabungkan sheet asli, data, gambar, TOTAL, dan footer..."):
-                    out_buf, ab_name, total_rows, total_imgs = build_combined_ab_workbook(container_files)
+                with st.spinner("Mengurutkan file, menyalin gambar, menggabungkan data & TOTAL..."):
+                    out_buf, ab_name, total_rows, total_imgs, order_label = build_combined_ab_workbook(container_files)
                     st.session_state["hasil_gabung_bytes"] = out_buf.getvalue()
                     st.session_state["hasil_gabung_name"] = f"{out_name_1}.xlsx"
 
                 st.success(
-                    f"✅ Selesai! Sheet gabungan **{ab_name}** berhasil dibuat "
-                    f"({total_rows} baris data gabungan, {total_imgs} gambar, TOTAL otomatis `=SUM` A+B)."
+                    f"✅ Selesai! Urutan: **{order_label}** | Sheet gabungan **{ab_name}** "
+                    f"({total_rows} baris data, **{total_imgs} gambar**, TOTAL otomatis `=SUM`)."
                 )
                 st.download_button(
                     label=f"⬇️ Download {out_name_1}.xlsx",
