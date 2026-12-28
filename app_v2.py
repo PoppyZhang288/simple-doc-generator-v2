@@ -613,7 +613,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     # ------------------------------------------
     # SHEET 2: {src} RMB SIMPLE (42 kolom)
-    # Sumber mapping mengikuti tabel 4. Ringkasan mapping kolom
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
     copy_sheet_exact(ws_src, ws_smp, cached_images)
@@ -670,7 +669,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     vo_filled = 0
     for r in range(data_start, data_end_src + 1):
-        # Ambil dari sheet PIPL货运专用AB RMB (ws_rmb):
+        # Ambil langsung dari sheet PIPL货运专用AB RMB (ws_rmb):
         # F <- AF, J <- AG, K <- AK, Y <- AL
         rmb_af = get_col_val_merged_safe(ws_rmb, r, "AF")
         rmb_ag = get_col_val_merged_safe(ws_rmb, r, "AG")
