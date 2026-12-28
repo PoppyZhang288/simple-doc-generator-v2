@@ -219,6 +219,24 @@ def shift_all_formulas_in_sheet(ws, insert_positions, max_row=None, max_col=None
                 ws.cell(r, c).value = shift_formula_columns(val, insert_positions)
 
 
+def shift_formula_rows(formula, row_offset):
+    """Menggeser nomor baris di dalam rumus Excel agar mengikuti baris tujuan (berurutan)."""
+    if not isinstance(formula, str) or not formula.startswith("=") or row_offset == 0:
+        return formula
+
+    parts = re.split(r'(".*?")', formula)
+    cell_ref_pattern = re.compile(r'(?<![A-Za-z0-9_])(\$?[A-Z]{1,3})(\$?)(\d+)(?![A-Za-z0-9_])')
+
+    def replace_ref(match):
+        col_part, abs_row, row_num = match.group(1), match.group(2), int(match.group(3))
+        new_row = max(1, row_num + row_offset)
+        return f"{col_part}{abs_row}{new_row}"
+
+    for i in range(0, len(parts), 2):
+        parts[i] = cell_ref_pattern.sub(replace_ref, parts[i])
+    return "".join(parts)
+
+
 def is_yellow_fill(cell):
     """Mendeteksi apakah sel memiliki background kuning."""
     if not cell.fill or cell.fill.fill_type not in ("solid", "lightGray", "mediumGray", "darkGray"):
@@ -244,7 +262,8 @@ def find_last_yellow_row(ws, start_row):
 def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name, simple_name, insert_positions, start_after_row):
     """
     Mengambil baris total dari masing-masing sheet container asli (mis. PIPL货运专用A, PIPL货运专用B),
-    menaruhnya tepat di bawah baris kuning paling bawah, lalu membuat 1 baris total akhir =SUM(...).
+    menaruhnya tepat di bawah baris kuning paling bawah (TANPA border),
+    lalu membuat 1 baris total akhir =SUM(...).
     """
     container_sheets = []
     prefix_upper = TARGET_MERGE_SHEET.upper()
@@ -263,8 +282,7 @@ def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name
 
     bold_font = Font(bold=True)
     center_align = Alignment(horizontal="center", vertical="center")
-    thin_side = Side(style="thin", color="000000")
-    border_box = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+    no_border = Border()
 
     sum_cols_new = set()
     first_data_row = insert_start_row
@@ -300,7 +318,7 @@ def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name
             dst_cell.value = col_total if has_num else f"='{s_name}'!{get_column_letter(old_c)}{t_row_c}"
             dst_cell.number_format = ws_c.cell(t_row_c, old_c).number_format
             dst_cell.alignment = copy.copy(center_align)
-            dst_cell.border = copy.copy(border_box)
+            dst_cell.border = copy.copy(no_border)
             sum_cols_new.add(new_c)
 
         cur_row += 1
@@ -314,7 +332,7 @@ def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name
             t_cell.value = f"=SUM({col_ltr}{first_data_row}:{col_ltr}{last_container_row})"
             t_cell.font = copy.copy(bold_font)
             t_cell.alignment = copy.copy(center_align)
-            t_cell.border = copy.copy(border_box)
+            t_cell.border = copy.copy(no_border)
             t_cell.number_format = ws_target.cell(first_data_row, new_c).number_format
 
 
@@ -412,8 +430,12 @@ def build_combined_ab_workbook(container_files):
             row_map[r] = dst_row
             if r in ws_src.row_dimensions:
                 ws_ab.row_dimensions[dst_row].height = ws_src.row_dimensions[r].height
+            row_offset = dst_row - r
             for c in range(1, ws_src.max_column + 1):
-                copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
+                dst_cell = ws_ab.cell(dst_row, c)
+                copy_cell_exact(ws_src.cell(r, c), dst_cell)
+                if isinstance(dst_cell.value, str) and dst_cell.value.startswith("="):
+                    dst_cell.value = shift_formula_rows(dst_cell.value, row_offset)
             dst_row += 1
 
         for img_info in cached_images:
@@ -448,6 +470,11 @@ def build_combined_ab_workbook(container_files):
             for c in range(1, ws_src.max_column + 1):
                 copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
             dst_row += 1
+
+    # Rekap total sheet A, B, ... + baris =SUM (tanpa border) langsung mulai dari PIPL货运专用AB
+    append_container_totals_after_yellow(
+        ws_ab, wb_out, combined_title, "", "", [], last_data_row + 1
+    )
 
     wb_out.remove(default_ws)
 
