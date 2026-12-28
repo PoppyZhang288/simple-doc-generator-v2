@@ -180,6 +180,146 @@ def is_numeric_price(val):
         return False
 
 
+def map_col_after_inserts(old_col, insert_cols_list):
+    """Menghitung indeks kolom baru setelah serangkaian insert_cols dijalankan berurutan."""
+    new_col = old_col
+    for pos in insert_cols_list:
+        if pos <= new_col:
+            new_col += 1
+    return new_col
+
+
+def shift_formula_columns(formula, insert_positions):
+    """Menggeser seluruh referensi kolom di dalam rumus Excel setelah insert_cols."""
+    if not isinstance(formula, str) or not formula.startswith("="):
+        return formula
+
+    parts = re.split(r'(".*?")', formula)
+    cell_ref_pattern = re.compile(r'(?<![A-Za-z0-9_])(\$?)([A-Z]{1,3})(\$?\d+)(?![A-Za-z0-9_])')
+
+    def replace_ref(match):
+        abs_col, col_ltr, row_part = match.group(1), match.group(2), match.group(3)
+        old_idx = column_index_from_string(col_ltr)
+        new_idx = map_col_after_inserts(old_idx, insert_positions)
+        return f"{abs_col}{get_column_letter(new_idx)}{row_part}"
+
+    for i in range(0, len(parts), 2):
+        parts[i] = cell_ref_pattern.sub(replace_ref, parts[i])
+    return "".join(parts)
+
+
+def shift_all_formulas_in_sheet(ws, insert_positions, max_row=None, max_col=None):
+    """Menggeser seluruh rumus yang sudah ada di dalam satu sheet."""
+    r_limit = max_row or ws.max_row
+    c_limit = max_col or ws.max_column
+    for r in range(1, r_limit + 1):
+        for c in range(1, c_limit + 1):
+            val = ws.cell(r, c).value
+            if isinstance(val, str) and val.startswith("="):
+                ws.cell(r, c).value = shift_formula_columns(val, insert_positions)
+
+
+def is_yellow_fill(cell):
+    """Mendeteksi apakah sel memiliki background kuning."""
+    if not cell.fill or cell.fill.fill_type not in ("solid", "lightGray", "mediumGray", "darkGray"):
+        return False
+    color = cell.fill.start_color
+    if not color or color.type != "rgb" or not color.rgb:
+        return False
+    rgb = str(color.rgb).upper()[-6:]
+    # Kuning umum di Excel (FFFF00, FFF2CC, FFE599, FFD966, dll.)
+    return rgb in ("FFFF00", "FFF2CC", "FFE699", "FFE599", "FFD966", "FFFF99", "FFFFCC")
+
+
+def find_last_yellow_row(ws, start_row):
+    """Mencari baris paling bawah yang memiliki fill warna kuning di area footer."""
+    last_y = None
+    for r in range(start_row, ws.max_row + 1):
+        for c in range(1, min(ws.max_column + 1, 35)):
+            if is_yellow_fill(ws.cell(r, c)):
+                last_y = r
+                break
+    return last_y
+
+
+def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name, simple_name, insert_positions, start_after_row):
+    """
+    Mengambil baris total dari masing-masing sheet container asli (mis. PIPL货运专用A, PIPL货运专用B),
+    menaruhnya tepat di bawah baris kuning paling bawah, lalu membuat 1 baris total akhir =SUM(...).
+    """
+    container_sheets = []
+    prefix_upper = TARGET_MERGE_SHEET.upper()
+    excluded = {src_sheet_name, rmb_name, simple_name}
+    for s_name in wb.sheetnames:
+        if s_name in excluded:
+            continue
+        if s_name.upper().startswith(prefix_upper) and "RMB" not in s_name.upper():
+            container_sheets.append(s_name)
+
+    if not container_sheets:
+        return
+
+    last_y = find_last_yellow_row(ws_target, start_after_row)
+    insert_start_row = (last_y + 1) if last_y else (ws_target.max_row + 1)
+
+    bold_font = Font(bold=True)
+    center_align = Alignment(horizontal="center", vertical="center")
+    thin_side = Side(style="thin", color="000000")
+    border_box = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    sum_cols_new = set()
+    first_data_row = insert_start_row
+    cur_row = insert_start_row
+
+    for s_name in container_sheets:
+        ws_c = wb[s_name]
+        t_row_c = find_total_row(ws_c)
+        if not t_row_c:
+            continue
+        data_end_c = t_row_c - 1
+
+        for old_c in range(1, ws_c.max_column + 1):
+            val = ws_c.cell(t_row_c, old_c).value
+            is_sum_col = (isinstance(val, str) and val.strip().upper().startswith("=SUM(")) or isinstance(val, (int, float))
+            if not is_sum_col:
+                continue
+
+            # Hitung nilai numerik dari sheet container asli agar aman tanpa cache formula
+            col_total = 0.0
+            has_num = False
+            if isinstance(val, (int, float)):
+                col_total = val
+                has_num = True
+            else:
+                for rr in range(3, data_end_c + 1):
+                    v_item = ws_c.cell(rr, old_c).value
+                    if isinstance(v_item, (int, float)):
+                        col_total += v_item
+                        has_num = True
+
+            new_c = map_col_after_inserts(old_c, insert_positions)
+            dst_cell = ws_target.cell(cur_row, new_c)
+            dst_cell.value = col_total if has_num else f"='{s_name}'!{get_column_letter(old_c)}{t_row_c}"
+            dst_cell.number_format = ws_c.cell(t_row_c, old_c).number_format
+            dst_cell.alignment = copy.copy(center_align)
+            dst_cell.border = copy.copy(border_box)
+            sum_cols_new.add(new_c)
+
+        cur_row += 1
+
+    last_container_row = cur_row - 1
+    if last_container_row >= first_data_row and sum_cols_new:
+        total_row_idx = cur_row
+        for new_c in sorted(sum_cols_new):
+            col_ltr = get_column_letter(new_c)
+            t_cell = ws_target.cell(total_row_idx, new_c)
+            t_cell.value = f"=SUM({col_ltr}{first_data_row}:{col_ltr}{last_container_row})"
+            t_cell.font = copy.copy(bold_font)
+            t_cell.alignment = copy.copy(center_align)
+            t_cell.border = copy.copy(border_box)
+            t_cell.number_format = ws_target.cell(first_data_row, new_c).number_format
+
+
 # ==========================================
 # TAHAP 1: PENGGABUNGAN FILE A, B, C, ...
 # (HANYA SHEET PIPL货运专用 YANG DIGABUNG)
@@ -391,6 +531,10 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
 
+    # Geser seluruh rumus asli mengikuti penambahan kolom
+    rmb_insert_positions = [pos for pos, _ in insert_rmb]
+    shift_all_formulas_in_sheet(ws_rmb, rmb_insert_positions)
+
     c_E = column_index_from_string("E")
     c_F = column_index_from_string("F")
     c_J = column_index_from_string("J")
@@ -463,6 +607,11 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.cell(t_row_src, c_W).border = copy.copy(all_border)
         ws_rmb.cell(t_row_src, c_W).alignment = copy.copy(center_middle_wrap)
 
+    # Tambahkan rekap sheet A, B, ... + baris TOTAL =SUM tepat di bawah baris kuning paling bawah
+    append_container_totals_after_yellow(
+        ws_rmb, wb, src_sheet_name, rmb_name, simple_name, rmb_insert_positions, data_end_src + 1
+    )
+
     # ------------------------------------------
     # SHEET 2: {src} RMB SIMPLE (SOP v7)
     # ------------------------------------------
@@ -488,6 +637,10 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             c = ws_smp.cell(r, col_idx)
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
+
+    # Geser seluruh rumus asli mengikuti penambahan kolom
+    smp_insert_positions = [pos for pos, _ in insert_simple]
+    shift_all_formulas_in_sheet(ws_smp, smp_insert_positions)
 
     black_header_cols = ["A", "B", "C", "D", "F", "J", "K", "U", "X", "Y", "Z", "AF"]
     for col_ltr in black_header_cols:
@@ -612,6 +765,11 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         for c_idx in (s_U, s_Y):
             ws_smp.cell(t_row_src, c_idx).border = copy.copy(all_border)
             ws_smp.cell(t_row_src, c_idx).alignment = copy.copy(center_middle_wrap)
+
+    # Tambahkan rekap sheet A, B, ... + baris TOTAL =SUM tepat di bawah baris kuning paling bawah
+    append_container_totals_after_yellow(
+        ws_smp, wb, src_sheet_name, rmb_name, simple_name, smp_insert_positions, data_end_src + 1
+    )
 
     out_buf = io.BytesIO()
     wb.save(out_buf)
