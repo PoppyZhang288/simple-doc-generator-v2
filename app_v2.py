@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, sheet lain tetap asli), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v5.")
+st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v5.")
 
 
 # ==========================================
@@ -91,12 +91,38 @@ def copy_sheet_exact(ws_src, ws_dst, cached_images):
 
 
 def find_total_row(ws):
-    """Mencari nomor baris yang berisi teks 'TOTAL'."""
-    for r in range(ws.max_row, 0, -1):
+    """
+    Mencari baris paling bawah sebagai batas data:
+    1. Prioritas utama: baris yang mengandung rumus =SUM( (meski tanpa tulisan 'TOTAL')
+    2. Fallback: baris yang bertuliskan 'TOTAL'
+    3. Fallback: baris tepat di atas teks VESSEL / CONTAINER NUMBER / Shipping
+    """
+    # 1. Cari dari bawah ke atas baris yang punya rumus =SUM(
+    for r in range(ws.max_row, 2, -1):
+        has_sum = any(
+            isinstance(ws.cell(r, c).value, str)
+            and ws.cell(r, c).value.strip().upper().startswith("=SUM(")
+            for c in range(1, ws.max_column + 1)
+        )
+        if has_sum:
+            return r
+
+    # 2. Fallback: cari tulisan 'TOTAL'
+    for r in range(ws.max_row, 2, -1):
         for c in range(1, min(ws.max_column + 1, 15)):
             val = ws.cell(r, c).value
             if isinstance(val, str) and val.strip().upper() == "TOTAL":
                 return r
+
+    # 3. Fallback: cari baris tepat di atas informasi pengiriman
+    for r in range(3, ws.max_row + 1):
+        for c in range(1, min(ws.max_column + 1, 15)):
+            val = ws.cell(r, c).value
+            if isinstance(val, str) and any(
+                k in val.upper() for k in ("VESSEL:", "CONTAINER NUMBER", "SHIPPING NUM")
+            ):
+                return r - 1
+
     return None
 
 
@@ -113,14 +139,12 @@ def make_unique_sheet_name(base_name, existing_names):
 
 
 def extract_suffix_label(filename, fallback_idx):
-    """Mengambil akhiran huruf/label seperti A, B, C dari nama file pendek maupun panjang (contoh: MAHEERA344A HMMU... -> A)."""
+    """Mengambil akhiran huruf/label seperti A, B, C dari nama file pendek maupun panjang."""
     stem = re.sub(r'\.xlsx$', '', filename, flags=re.IGNORECASE)
     stem = re.sub(r'\s*(test|final|copy)\s*$', '', stem, flags=re.IGNORECASE).strip()
-    # Prioritas 1: pola kode container seperti MAHEERA344A / MAHEERA343B di awal atau tengah nama
     m = re.search(r'[A-Za-z]+\d+([A-Za-z])\b', stem)
     if m:
         return m.group(1).upper()
-    # Prioritas 2: huruf terakhir di akhir nama file
     m2 = re.search(r'([A-Za-z])$', stem)
     return m2.group(1).upper() if m2 else chr(65 + fallback_idx)
 
@@ -189,12 +213,10 @@ def build_combined_ab_workbook(container_files):
             cached_images = extract_images_data(ws_src)
             base_clean = s_name.strip()
 
-            # Salin seluruh sheet asli dengan akhiran A/B/C agar tidak ada yang hilang atau tertimpa
             new_name = make_unique_sheet_name(f"{base_clean}{suffix}", wb_out.sheetnames)
             ws_copy = wb_out.create_sheet(title=new_name)
             copy_sheet_exact(ws_src, ws_copy, cached_images)
 
-            # Hanya masukkan sheet PIPL货运专用 ke antrean penggabungan
             if base_clean.upper() == TARGET_MERGE_SHEET.upper():
                 sheets_to_merge.append((f.name, suffix, base_clean, ws_src, cached_images))
             else:
@@ -248,20 +270,25 @@ def build_combined_ab_workbook(container_files):
             if t_row < ws_src.max_row:
                 footer_blocks.append((ws_src, t_row + 1, ws_src.max_row))
 
-        row_offset = dst_row - (header_rows + 1)
-
+        row_map = {}
         for r in range(header_rows + 1, data_end + 1):
+            # Lewati baris kosong agar data A -> B -> C menyambung rapat tanpa jarak
+            if all(ws_src.cell(r, c).value in (None, "") for c in range(1, ws_src.max_column + 1)):
+                continue
+            row_map[r] = dst_row
             if r in ws_src.row_dimensions:
                 ws_ab.row_dimensions[dst_row].height = ws_src.row_dimensions[r].height
             for c in range(1, ws_src.max_column + 1):
                 copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
             dst_row += 1
 
+        # Salin gambar berdasarkan mapping baris baru (akurat meski ada baris kosong yang dilewati)
         for img_info in cached_images:
             anchor = img_info["anchor"]
             if hasattr(anchor, "_from"):
-                img_row_0 = anchor._from.row
-                if header_rows <= img_row_0 < data_end:
+                src_row_1 = anchor._from.row + 1
+                if src_row_1 in row_map:
+                    row_offset = row_map[src_row_1] - src_row_1
                     ws_ab.add_image(build_image_from_cache(img_info, row_offset=row_offset, col_offset=0))
                     total_images += 1
 
@@ -281,7 +308,7 @@ def build_combined_ab_workbook(container_files):
 
     for ws_src, f_start, f_end in footer_blocks:
         for r in range(f_start, f_end + 1):
-            if all(ws_src.cell(r, c).value is None for c in range(1, ws_src.max_column + 1)):
+            if all(ws_src.cell(r, c).value in (None, "") for c in range(1, ws_src.max_column + 1)):
                 continue
             if r in ws_src.row_dimensions:
                 ws_ab.row_dimensions[dst_row].height = ws_src.row_dimensions[r].height
@@ -327,7 +354,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     """
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
 
-    # Prioritaskan sheet gabungan PIPL货运专用AB/ABC
     src_sheet_name = wb.sheetnames[-1]
     for name in reversed(wb.sheetnames):
         if name.upper().startswith(TARGET_MERGE_SHEET.upper()) and "RMB" not in name.upper():
@@ -655,7 +681,8 @@ with tab1:
     st.write(
         "Walaupun file memiliki banyak sheet (`SUMMARY总表`, `stuff position打印清单`, `装柜位置`, "
         "`photo of red position+seal`, `pi`), **yang digabungkan hanya sheet `PIPL货运专用`**. "
-        "Semua sheet lainnya tetap disalin utuh apa adanya dengan akhiran A/B/C."
+        "Deteksi baris bawah otomatis membaca rumus **`=SUM(`** (meski tanpa teks `"TOTAL"`), "
+        "dan baris kosong otomatis dilewati agar data A → B → C menyambung rapat."
     )
 
     container_files = st.file_uploader(
@@ -678,7 +705,7 @@ with tab1:
 
                 st.success(
                     f"✅ Selesai! Urutan: **{order_label}** | Sheet gabungan **{ab_name}** "
-                    f"({total_rows} baris data, **{total_imgs} gambar**, TOTAL otomatis `=SUM`). "
+                    f"({total_rows} baris data rapat, **{total_imgs} gambar**, TOTAL otomatis `=SUM`). "
                     f"Sheet lain yang disalin utuh: **{other_cnt}** sheet."
                 )
                 st.download_button(
