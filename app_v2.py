@@ -227,7 +227,6 @@ def is_yellow_fill(cell):
     if not color or color.type != "rgb" or not color.rgb:
         return False
     rgb = str(color.rgb).upper()[-6:]
-    # Kuning umum di Excel (FFFF00, FFF2CC, FFE599, FFD966, dll.)
     return rgb in ("FFFF00", "FFF2CC", "FFE699", "FFE599", "FFD966", "FFFF99", "FFFFCC")
 
 
@@ -284,7 +283,6 @@ def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name
             if not is_sum_col:
                 continue
 
-            # Hitung nilai numerik dari sheet container asli agar aman tanpa cache formula
             col_total = 0.0
             has_num = False
             if isinstance(val, (int, float)):
@@ -531,7 +529,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
 
-    # Geser seluruh rumus asli mengikuti penambahan kolom
     rmb_insert_positions = [pos for pos, _ in insert_rmb]
     shift_all_formulas_in_sheet(ws_rmb, rmb_insert_positions)
 
@@ -607,7 +604,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.cell(t_row_src, c_W).border = copy.copy(all_border)
         ws_rmb.cell(t_row_src, c_W).alignment = copy.copy(center_middle_wrap)
 
-    # Tambahkan rekap sheet A, B, ... + baris TOTAL =SUM tepat di bawah baris kuning paling bawah
     append_container_totals_after_yellow(
         ws_rmb, wb, src_sheet_name, rmb_name, simple_name, rmb_insert_positions, data_end_src + 1
     )
@@ -638,7 +634,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
 
-    # Geser seluruh rumus asli mengikuti penambahan kolom
     smp_insert_positions = [pos for pos, _ in insert_simple]
     shift_all_formulas_in_sheet(ws_smp, smp_insert_positions)
 
@@ -766,7 +761,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             ws_smp.cell(t_row_src, c_idx).border = copy.copy(all_border)
             ws_smp.cell(t_row_src, c_idx).alignment = copy.copy(center_middle_wrap)
 
-    # Tambahkan rekap sheet A, B, ... + baris TOTAL =SUM tepat di bawah baris kuning paling bawah
     append_container_totals_after_yellow(
         ws_smp, wb, src_sheet_name, rmb_name, simple_name, smp_insert_positions, data_end_src + 1
     )
@@ -832,7 +826,7 @@ with tab1:
         key="containers_v2"
     )
     out_name_1 = st.text_input(
-        "Nama File Output (dipakai juga di Tahap 2, tanpa .xlsx)",
+        "Nama File Output (dipakai juga di Tahap 2 jika otomatis, tanpa .xlsx)",
         value="MAHEERA344AB_GABUNGAN",
         key="out1"
     ).strip() or "MAHEERA344AB_GABUNGAN"
@@ -865,15 +859,43 @@ with tab1:
 
 with tab2:
     st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP v7)")
+    st.write(
+        "Pilih sumber file gabungan: bisa langsung dari **Tahap 1**, "
+        "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu."
+    )
 
-    if "hasil_gabung_bytes" not in st.session_state:
-        st.warning("Belum ada hasil dari Tahap 1. Silakan jalankan **Tahap 1** terlebih dahulu.")
+    sumber_t2 = st.radio(
+        "Sumber File Gabungan:",
+        ["Upload manual (.xlsx)", "Gunakan hasil Tahap 1 (otomatis)"],
+        horizontal=True,
+        key="sumber_t2_radio"
+    )
+
+    gabung_bytes = None
+    gabung_name = None
+
+    if sumber_t2 == "Gunakan hasil Tahap 1 (otomatis)":
+        if "hasil_gabung_bytes" in st.session_state:
+            gabung_bytes = st.session_state["hasil_gabung_bytes"]
+            gabung_name = st.session_state["hasil_gabung_name"]
+            st.info(f"File dari Tahap 1 siap diproses: **{gabung_name}**")
+        else:
+            st.warning("Belum ada hasil dari Tahap 1. Silakan jalankan **Tahap 1** dulu atau pilih **Upload manual (.xlsx)**.")
     else:
-        gabung_bytes = st.session_state["hasil_gabung_bytes"]
-        gabung_name = st.session_state["hasil_gabung_name"]
-        st.info(f"File dari Tahap 1 siap diproses: **{gabung_name}**")
+        up_gabung = st.file_uploader(
+            "Upload file gabungan yang sudah diedit (.xlsx)",
+            type=["xlsx"],
+            key="up_gabung_t2"
+        )
+        if up_gabung:
+            gabung_bytes = up_gabung.getvalue()
+            gabung_name = up_gabung.name
+            st.info(f"File manual siap diproses: **{gabung_name}**")
 
-        if st.button("✨ Buat 2 Sheet (RMB & RMB SIMPLE)", type="primary", use_container_width=True):
+    if st.button("✨ Buat 2 Sheet (RMB & RMB SIMPLE)", type="primary", use_container_width=True):
+        if not gabung_bytes:
+            st.warning("File gabungan belum tersedia. Silakan upload manual atau jalankan Tahap 1 terlebih dahulu.")
+        else:
             try:
                 with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP v7..."):
                     out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
