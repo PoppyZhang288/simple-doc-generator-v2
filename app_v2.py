@@ -613,6 +613,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     # ------------------------------------------
     # SHEET 2: {src} RMB SIMPLE (42 kolom)
+    # Sumber mapping mengikuti tabel 4. Ringkasan mapping kolom
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
     copy_sheet_exact(ws_src, ws_smp, cached_images)
@@ -669,25 +670,36 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     vo_filled = 0
     for r in range(data_start, data_end_src + 1):
-        m = row_meta[r]
-        if m["nama_simple"] != "":
-            ws_smp.cell(r, s_F).value = m["nama_simple"]
-        ws_smp.cell(r, s_J).value = m["material"] if m["material"] is not None else ""
-        if m["hs_code"] not in (None, ""):
+        # Ambil dari sheet PIPL货运专用AB RMB (ws_rmb):
+        # F <- AF, J <- AG, K <- AK, Y <- AL
+        rmb_af = get_col_val_merged_safe(ws_rmb, r, "AF")
+        rmb_ag = get_col_val_merged_safe(ws_rmb, r, "AG")
+        rmb_ak = get_col_val_merged_safe(ws_rmb, r, "AK")
+        rmb_al = get_col_val_merged_safe(ws_rmb, r, "AL")
+
+        if rmb_af not in (None, ""):
+            ws_smp.cell(r, s_F).value = rmb_af
+        ws_smp.cell(r, s_J).value = rmb_ag if rmb_ag is not None else ""
+        if rmb_ak not in (None, ""):
             hc = ws_smp.cell(r, s_K)
-            hc.value = str(m["hs_code"]).strip()
+            hc.value = str(rmb_ak).strip()
             hc.number_format = "@"
         else:
             ws_smp.cell(r, s_K).value = ""
 
-        # V (Real Price): ambil dari kolom W (price rmb) pada sheet RMB SIMPLE
+        # V (Real Price): dari kolom W sheet PIPL货运专用AB RMB SIMPLE
         ws_smp.cell(r, s_V).value = f"=W{r}"
 
-        if m["has_af_price"]:
-            ws_smp.cell(r, s_Y).value = m["af_price"]
+        # Y (Price RMB): dari kolom AL sheet PIPL货运专用AB RMB
+        if is_numeric_price(rmb_al):
+            ws_smp.cell(r, s_Y).value = rmb_al
         else:
             ws_smp.cell(r, s_Y).value = f"=ROUND(W{r}*47.5%,2)"
+
+        # AA (Marks&No): rumus dari A dan B
         ws_smp.cell(r, s_AA).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
+
+        # AH (Nomor VO SGS): dari kolom AM sheet PIPL货运专用AB RMB SIMPLE
         vo_am = get_col_val_merged_safe(ws_smp, r, "AM")
         if vo_am not in (None, ""):
             ws_smp.cell(r, s_AH).value = str(vo_am).strip()
