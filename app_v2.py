@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + urut A-B-C + TOTAL gabungan, lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v5.")
+st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, sheet lain tetap asli), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v5.")
 
 
 # ==========================================
@@ -113,11 +113,16 @@ def make_unique_sheet_name(base_name, existing_names):
 
 
 def extract_suffix_label(filename, fallback_idx):
-    """Mengambil akhiran huruf/label seperti A, B, C dari nama file (contoh: MAHEERA343A -> A)."""
+    """Mengambil akhiran huruf/label seperti A, B, C dari nama file pendek maupun panjang (contoh: MAHEERA344A HMMU... -> A)."""
     stem = re.sub(r'\.xlsx$', '', filename, flags=re.IGNORECASE)
     stem = re.sub(r'\s*(test|final|copy)\s*$', '', stem, flags=re.IGNORECASE).strip()
-    m = re.search(r'([A-Za-z])$', stem)
-    return m.group(1).upper() if m else chr(65 + fallback_idx)
+    # Prioritas 1: pola kode container seperti MAHEERA344A / MAHEERA343B di awal atau tengah nama
+    m = re.search(r'[A-Za-z]+\d+([A-Za-z])\b', stem)
+    if m:
+        return m.group(1).upper()
+    # Prioritas 2: huruf terakhir di akhir nama file
+    m2 = re.search(r'([A-Za-z])$', stem)
+    return m2.group(1).upper() if m2 else chr(65 + fallback_idx)
 
 
 def get_col_val_safe(ws, row_idx, col_letter):
@@ -156,7 +161,11 @@ def is_numeric_price(val):
 
 # ==========================================
 # TAHAP 1: PENGGABUNGAN FILE A, B, C, ...
+# (HANYA SHEET PIPL货运专用 YANG DIGABUNG)
 # ==========================================
+TARGET_MERGE_SHEET = "PIPL货运专用"
+
+
 def build_combined_ab_workbook(container_files):
     file_items = []
     for idx, f in enumerate(container_files):
@@ -167,8 +176,9 @@ def build_combined_ab_workbook(container_files):
     wb_out = openpyxl.Workbook()
     default_ws = wb_out.active
 
-    parsed_sheets = []
+    sheets_to_merge = []
     suffixes = []
+    copied_other_count = 0
 
     for suffix, _, f in file_items:
         wb_src = openpyxl.load_workbook(io.BytesIO(f.getvalue()), data_only=False)
@@ -178,19 +188,25 @@ def build_combined_ab_workbook(container_files):
             ws_src = wb_src[s_name]
             cached_images = extract_images_data(ws_src)
             base_clean = s_name.strip()
+
+            # Salin seluruh sheet asli dengan akhiran A/B/C agar tidak ada yang hilang atau tertimpa
             new_name = make_unique_sheet_name(f"{base_clean}{suffix}", wb_out.sheetnames)
             ws_copy = wb_out.create_sheet(title=new_name)
             copy_sheet_exact(ws_src, ws_copy, cached_images)
-            parsed_sheets.append((f.name, suffix, base_clean, ws_src, cached_images))
 
-    if not parsed_sheets:
-        raise ValueError("Tidak ada sheet yang bisa dibaca dari file yang diunggah.")
+            # Hanya masukkan sheet PIPL货运专用 ke antrean penggabungan
+            if base_clean.upper() == TARGET_MERGE_SHEET.upper():
+                sheets_to_merge.append((f.name, suffix, base_clean, ws_src, cached_images))
+            else:
+                copied_other_count += 1
 
-    first_base = parsed_sheets[0][2]
-    combined_title = make_unique_sheet_name(f"{first_base}{''.join(suffixes)}", wb_out.sheetnames)
+    if not sheets_to_merge:
+        raise ValueError(f"Sheet '{TARGET_MERGE_SHEET}' tidak ditemukan di file yang diunggah.")
+
+    combined_title = make_unique_sheet_name(f"{TARGET_MERGE_SHEET}{''.join(suffixes)}", wb_out.sheetnames)
     ws_ab = wb_out.create_sheet(title=combined_title)
 
-    ws_first = parsed_sheets[0][3]
+    ws_first = sheets_to_merge[0][3]
     if ws_first.views.sheetView:
         ws_ab.views.sheetView[0].showGridLines = ws_first.views.sheetView[0].showGridLines
     if ws_first.freeze_panes:
@@ -200,7 +216,7 @@ def build_combined_ab_workbook(container_files):
         ws_ab.column_dimensions[col_letter].hidden = col_dim.hidden
 
     header_rows = 2
-    max_col = max(ws.max_column for _, _, _, ws, _ in parsed_sheets)
+    max_col = max(ws.max_column for _, _, _, ws, _ in sheets_to_merge)
     for r in range(1, header_rows + 1):
         if r in ws_first.row_dimensions:
             ws_ab.row_dimensions[r].height = ws_first.row_dimensions[r].height
@@ -214,7 +230,7 @@ def build_combined_ab_workbook(container_files):
     footer_blocks = []
     total_images = 0
 
-    for _, _, _, ws_src, cached_images in parsed_sheets:
+    for _, _, _, ws_src, cached_images in sheets_to_merge:
         t_row = find_total_row(ws_src)
         data_end = (t_row - 1) if t_row else ws_src.max_row
 
@@ -278,7 +294,7 @@ def build_combined_ab_workbook(container_files):
     out_buf = io.BytesIO()
     wb_out.save(out_buf)
     out_buf.seek(0)
-    return out_buf, combined_title, last_data_row - header_rows, total_images, "".join(suffixes)
+    return out_buf, combined_title, last_data_row - header_rows, total_images, "".join(suffixes), copied_other_count
 
 
 # ==========================================
@@ -310,7 +326,14 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
       - AG <- AM (Nomor VO SGS, merge jika sama & berurutan; baca aman sel ter-merge)
     """
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
+
+    # Prioritaskan sheet gabungan PIPL货运专用AB/ABC
     src_sheet_name = wb.sheetnames[-1]
+    for name in reversed(wb.sheetnames):
+        if name.upper().startswith(TARGET_MERGE_SHEET.upper()) and "RMB" not in name.upper():
+            src_sheet_name = name
+            break
+
     ws_src = wb[src_sheet_name]
     cached_images = extract_images_data(ws_src)
 
@@ -333,7 +356,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     data_end_src = (t_row_src - 1) if t_row_src else ws_src.max_row
     col_C_0 = 2
 
-    # Baca sumber data sebelum penyisipan kolom baru
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
         val_z = get_col_val_merged_safe(ws_src, r, "Z")
@@ -386,7 +408,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         if m["nama_simple"] != "":
             ws_rmb.cell(r, c_F).value = m["nama_simple"]
         ws_rmb.cell(r, c_J).value = m["material"] if m["material"] is not None else ""
-        # V: ambil AF jika ada harganya, jika tidak pakai rumus =ROUND(S{r}*47.5%,2)
         if m["has_af_price"]:
             ws_rmb.cell(r, c_V).value = m["af_price"]
         else:
@@ -394,8 +415,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.cell(r, c_X).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
         ws_rmb.cell(r, c_AE).value = ws_rmb.cell(r, c_E).value
 
-    # Merge vertikal F, V, W mengikuti kelompok Nama Simple (pisah jika harga berbeda)
-    # Material (J) tidak di-merge sesuai SOP.
     rmb_conflicts = []
     r = data_start
     while r <= data_end_src:
@@ -435,7 +454,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             sub_r = sub_end + 1
         r = end_sn + 1
 
-    # Salin picture dari C ke AD (gambar asli di C tetap ada)
     col_AD_0 = c_AD - 1
     pic_ad = 0
     for img_info in cached_images:
@@ -473,7 +491,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
 
-    # Header baris 1 & 2 hitam-putih pada kolom wajib SOP
     black_header_cols = ["A", "B", "C", "D", "F", "J", "K", "U", "X", "Y", "Z", "AF"]
     for col_ltr in black_header_cols:
         c_idx = column_index_from_string(col_ltr)
@@ -512,8 +529,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_smp.cell(r, s_Z).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
         ws_smp.cell(r, s_AG).value = str(m["vo_sgs"]).strip() if m["vo_sgs"] not in (None, "") else ""
 
-    # Merge vertikal F, K, U, X, Y mengikuti Nama Simple (pisah jika harga berbeda)
-    # Material (J) tidak di-merge sesuai SOP.
     simple_conflicts = []
     r = data_start
     while r <= data_end_src:
@@ -558,7 +573,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             sub_r = sub_end + 1
         r = end_nv + 1
 
-    # Merge vertikal Nomor VO SGS (AG) jika sama dan berurutan (kosong tidak di-merge)
     r = data_start
     while r <= data_end_src:
         vo_val = ws_smp.cell(r, s_AG).value
@@ -577,7 +591,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             ws_smp.merge_cells(start_row=r, start_column=s_AG, end_row=vo_end, end_column=s_AG)
         r = vo_end + 1
 
-    # Salin picture dari C ke AF (gambar asli di C tetap ada)
     col_AF_0 = s_AF - 1
     pic_af = 0
     for img_info in cached_images:
@@ -633,16 +646,16 @@ with st.sidebar:
 # MAIN: PILIH TAHAP PROSES
 # ==========================================
 tab1, tab2 = st.tabs([
-    "1️⃣ Tahap 1: Penggabungan Saja (Urut A-B-C)",
+    "1️⃣ Tahap 1: Penggabungan PIPL货运专用 (Urut A-B-C)",
     "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP v5)"
 ])
 
 with tab1:
-    st.subheader("1️⃣ Penggabungan File A, B, C, ... Menjadi 1 Doc")
+    st.subheader("1️⃣ Penggabungan Khusus Sheet `PIPL货运专用`")
     st.write(
-        "Walaupun file di-upload tidak berurutan (misal B dulu baru A), sistem akan "
-        "**otomatis mengurutkan A → B → C**, menyimpan setiap sheet asli utuh, "
-        "dan membuat **1 sheet gabungan (`...AB` / `...ABC`)** lengkap dengan **seluruh gambar** dan **TOTAL `=SUM`** gabungan."
+        "Walaupun file memiliki banyak sheet (`SUMMARY总表`, `stuff position打印清单`, `装柜位置`, "
+        "`photo of red position+seal`, `pi`), **yang digabungkan hanya sheet `PIPL货运专用`**. "
+        "Semua sheet lainnya tetap disalin utuh apa adanya dengan akhiran A/B/C."
     )
 
     container_files = st.file_uploader(
@@ -651,21 +664,22 @@ with tab1:
         accept_multiple_files=True,
         key="containers_v2"
     )
-    out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="MAHEERA343AB_GABUNGAN", key="out1")
+    out_name_1 = st.text_input("Nama File Output Tahap 1 (tanpa .xlsx)", value="MAHEERA344AB_GABUNGAN", key="out1")
 
     if st.button("🚀 Jalankan Penggabungan", type="primary", use_container_width=True):
         if len(container_files) < 2:
             st.warning("Upload minimal 2 file (.xlsx), misalnya file A dan file B.")
         else:
             try:
-                with st.spinner("Mengurutkan file, menyalin gambar, menggabungkan data & TOTAL..."):
-                    out_buf, ab_name, total_rows, total_imgs, order_label = build_combined_ab_workbook(container_files)
+                with st.spinner("Mengurutkan file, menyalin seluruh sheet asli, menggabungkan PIPL货运专用..."):
+                    out_buf, ab_name, total_rows, total_imgs, order_label, other_cnt = build_combined_ab_workbook(container_files)
                     st.session_state["hasil_gabung_bytes"] = out_buf.getvalue()
                     st.session_state["hasil_gabung_name"] = f"{out_name_1}.xlsx"
 
                 st.success(
                     f"✅ Selesai! Urutan: **{order_label}** | Sheet gabungan **{ab_name}** "
-                    f"({total_rows} baris data, **{total_imgs} gambar**, TOTAL otomatis `=SUM`)."
+                    f"({total_rows} baris data, **{total_imgs} gambar**, TOTAL otomatis `=SUM`). "
+                    f"Sheet lain yang disalin utuh: **{other_cnt}** sheet."
                 )
                 st.download_button(
                     label=f"⬇️ Download {out_name_1}.xlsx",
@@ -681,7 +695,7 @@ with tab1:
 with tab2:
     st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP v5)")
     st.write(
-        "Mengambil file gabungan dari **Tahap 1** (otomatis tersimpan) atau upload manual, "
+        "Mengambil sheet gabungan **`PIPL货运专用AB`** dari **Tahap 1** (otomatis tersimpan) atau upload manual, "
         "lalu membuat **2 sheet baru**: **`{sheet} RMB`** dan **`{sheet} RMB SIMPLE`** "
         "dengan fallback harga `=ROUND(S*47.5%,2)` saat kolom AF kosong, "
         "merge vertikal (tanpa merge Material), header hitam-putih, dan salinan gambar."
