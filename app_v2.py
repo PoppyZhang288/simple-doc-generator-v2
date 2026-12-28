@@ -272,8 +272,8 @@ def find_last_yellow_row(ws, start_row):
 def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name, simple_name, insert_positions, start_after_row):
     """
     Mengambil baris total dari masing-masing sheet container asli (mis. PIPL货运专用A, PIPL货运专用B),
-    menaruhnya tepat di bawah baris kuning paling bawah (TANPA border),
-    lalu membuat 1 baris total akhir =SUM(...).
+    menaruhnya tepat di bawah baris kuning paling bawah (TANPA border & berupa angka statis tanpa rumus),
+    lalu membuat 1 baris total akhir =SUM(...) (bold, tanpa border).
     """
     container_sheets = []
     prefix_upper = TARGET_MERGE_SHEET.upper()
@@ -325,7 +325,8 @@ def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name
 
             new_c = map_col_after_inserts(old_c, insert_positions)
             dst_cell = ws_target.cell(cur_row, new_c)
-            dst_cell.value = col_total if has_num else f"='{s_name}'!{get_column_letter(old_c)}{t_row_c}"
+            # Hanya tulis angka langsung (manual/statis), tanpa rumus
+            dst_cell.value = col_total if has_num else None
             dst_cell.number_format = ws_c.cell(t_row_c, old_c).number_format
             dst_cell.alignment = copy.copy(center_align)
             dst_cell.border = copy.copy(no_border)
@@ -481,7 +482,7 @@ def build_combined_ab_workbook(container_files):
                 copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
             dst_row += 1
 
-    # Rekap total sheet A, B, ... + baris =SUM (tanpa border) langsung mulai dari PIPL货运专用AB
+    # Rekap total sheet A, B, ... (angka statis tanpa rumus & tanpa border) + baris =SUM bold
     append_container_totals_after_yellow(
         ws_ab, wb_out, combined_title, "", "", [], last_data_row + 1
     )
@@ -525,9 +526,9 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     header_rows = 2
     data_start = header_rows + 1
-    # Gunakan find_data_total_row agar berhenti tepat di baris TOTAL data (tidak melebar ke rekap bawah)
     t_row_src = find_data_total_row(ws_src)
     data_end_src = (t_row_src - 1) if t_row_src else ws_src.max_row
+    border_end_row = t_row_src if t_row_src else data_end_src
     col_C_0 = 2
 
     row_meta = {}
@@ -565,7 +566,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.insert_cols(col_idx)
         ws_rmb.cell(2, col_idx).value = header_title
         ws_rmb.column_dimensions[get_column_letter(col_idx)].width = 16
-        for r in range(1, data_end_src + 1):
+        for r in range(1, border_end_row + 1):
             c = ws_rmb.cell(r, col_idx)
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
@@ -666,7 +667,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_smp.insert_cols(col_idx)
         ws_smp.cell(2, col_idx).value = header_title
         ws_smp.column_dimensions[get_column_letter(col_idx)].width = 16
-        for r in range(1, data_end_src + 1):
+        for r in range(1, border_end_row + 1):
             c = ws_smp.cell(r, col_idx)
             c.border = copy.copy(all_border)
             c.alignment = copy.copy(center_middle_wrap)
