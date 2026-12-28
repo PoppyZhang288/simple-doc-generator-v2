@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + urut A-B-C + TOTAL gabungan, lalu (2) Proses sheet RMB SIMPLE sesuai SOP.")
+st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + urut A-B-C + TOTAL gabungan, lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP.")
 
 
 # ==========================================
@@ -30,11 +30,10 @@ def copy_cell_exact(src_cell, dst_cell):
 
 
 def extract_images_data(ws):
-    """Mengekstrak seluruh gambar 1 kali ke memori agar tidak gagal saat disalin berkali-kali."""
+    """Mengekstrak seluruh gambar 1 kali ke memori & reset img.ref agar tidak closed saat wb.save()."""
     extracted = []
     for img in getattr(ws, "_images", []):
         img_bytes = img._data()
-        # Reset stream gambar asli agar tidak tertutup saat wb.save()
         img.ref = io.BytesIO(img_bytes)
         anchor_copy = copy.deepcopy(img.anchor)
         extracted.append({
@@ -119,6 +118,25 @@ def extract_suffix_label(filename, fallback_idx):
     stem = re.sub(r'\s*(test|final|copy)\s*$', '', stem, flags=re.IGNORECASE).strip()
     m = re.search(r'([A-Za-z])$', stem)
     return m.group(1).upper() if m else chr(65 + fallback_idx)
+
+
+def read_src_meta(ws_src, data_start, data_end):
+    """Membaca kolom sumber AH, AI, AL, AM sebelum penyisipan kolom baru."""
+    def get_val(row_idx, col_letter):
+        c_idx = column_index_from_string(col_letter)
+        if c_idx <= ws_src.max_column:
+            return ws_src.cell(row_idx, c_idx).value
+        return None
+
+    meta = {}
+    for r in range(data_start, data_end + 1):
+        meta[r] = {
+            "nama_simple": get_val(r, "AH"),
+            "material": get_val(r, "AI"),
+            "hs_code": get_val(r, "AL"),
+            "price_rmb": get_val(r, "AM"),
+        }
+    return meta
 
 
 # ==========================================
@@ -249,40 +267,33 @@ def build_combined_ab_workbook(container_files):
 
 
 # ==========================================
-# TAHAP 2: PEMBUATAN SHEET RMB SIMPLE (SOP)
+# TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE)
 # ==========================================
-def build_rmb_simple_workbook(gabung_bytes):
+def build_two_rmb_sheets_workbook(gabung_bytes):
     """
-    Membuat sheet 'RMB SIMPLE' sesuai SOP PEMBUATAN SHEET RMB50 SIMPLE:
-    1. Penambahan kolom pada posisi akhir:
-       J=Material, K=HS Code, U=Total Qty, X=Price RMB, Y=Total Amount RMB,
-       Z=Marks&No, AF=Picture, AG=Nomor VO SGS
-    2. Header baris 1-2 background hitam & teks putih pada kolom:
-       A, B, C, D, F, J, K, U, X, Y, Z, AF
-    3. Mapping sumber (setelah geser kolom atau fallback posisi asli):
-       F <- AH (Nama Simple), J <- AI (Material), K <- AL (HS Code),
-       X <- AM (Price RMB), U <- SUM(T), Y <- X * SUM(T),
-       Z <- CONCATENATE(" COMSTAR ", A, " BOX NO ", B),
-       AF <- copy seluruh picture dari C, AG <- Nomor VO SGS (kosong jika tidak ada)
-    4. Merge vertikal F, U, X, Y mengikuti kelompok Nama Simple yang sama
-       (dipisah jika Price RMB berbeda dalam kelompok yang sama).
+    Membuat 2 sheet baru dari sheet gabungan terakhir (mis. PIPL货运专用AB):
+    1) {src} RMB:
+       Tambah kolom J(Material), V(Price RMB), W(Total Amount RMB),
+       X(Marks&No), AD(Picture dari C), AE(Supplier Code dari E)
+    2) {src} RMB SIMPLE:
+       Tambah kolom K(HS Code), U(Total Qty), AG(Nomor VO SGS)
+       sehingga posisi akhir: J, K, U, X, Y, Z, AF, AG
+       + Header hitam-putih pada A, B, C, D, F, J, K, U, X, Y, Z, AF
+       + Short name F dari AH (Nama Simple), merge F/U/X/Y per (Nama Simple, Price)
+       + Picture C -> AF
     """
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
-
-    # Pilih sheet sumber: sheet terakhir (AB/ABC) jika ada
     src_sheet_name = wb.sheetnames[-1]
     ws_src = wb[src_sheet_name]
     cached_images = extract_images_data(ws_src)
 
-    # Hapus sheet RMB SIMPLE lama jika sebelumnya sudah ada
-    rmb_name = "RMB SIMPLE"
-    if rmb_name in wb.sheetnames:
-        del wb[rmb_name]
+    rmb_name = f"{src_sheet_name} RMB"[:31]
+    simple_name = f"{src_sheet_name} RMB SIMPLE"[:31]
 
-    ws = wb.create_sheet(title=rmb_name)
-    copy_sheet_exact(ws_src, ws, cached_images)
+    for old_name in (rmb_name, simple_name):
+        if old_name in wb.sheetnames:
+            del wb[old_name]
 
-    # Styling standar SOP
     thin_side = Side(style="thin", color="000000")
     all_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
     center_middle_wrap = Alignment(horizontal="center", vertical="center", wrap_text=True)
@@ -290,31 +301,111 @@ def build_rmb_simple_workbook(gabung_bytes):
     header_white_font = Font(color="FFFFFF", bold=True)
 
     header_rows = 2
-    t_row = find_total_row(ws)
-    data_end = (t_row - 1) if t_row else ws.max_row
     data_start = header_rows + 1
+    t_row_src = find_total_row(ws_src)
+    data_end_src = (t_row_src - 1) if t_row_src else ws_src.max_row
+    row_meta = read_src_meta(ws_src, data_start, data_end_src)
+    col_C_0 = 2
 
-    # 1. Baca data sumber sebelum menyisipkan kolom baru
-    #    (di sheet gabungan asli, kolom AH=34, AI=35, AL=38, AM=39 jika ada)
-    def get_src_col_val(row_idx, col_letter):
-        c_idx = column_index_from_string(col_letter)
-        if c_idx <= ws_src.max_column:
-            return ws_src.cell(row_idx, c_idx).value
-        return None
+    # ------------------------------------------
+    # SHEET 1: {src} RMB
+    # ------------------------------------------
+    ws_rmb = wb.create_sheet(title=rmb_name)
+    copy_sheet_exact(ws_src, ws_rmb, cached_images)
 
-    row_meta = {}
-    for r in range(data_start, data_end + 1):
-        row_meta[r] = {
-            "nama_simple": get_src_col_val(r, "AH"),
-            "material": get_src_col_val(r, "AI"),
-            "hs_code": get_src_col_val(r, "AL"),
-            "price_rmb": get_src_col_val(r, "AM"),
-        }
+    insert_rmb = [
+        (10, "Material"),          # J
+        (22, "Price RMB"),         # V
+        (23, "Total Amount RMB"),  # W
+        (24, "Marks&No"),          # X
+        (30, "Picture"),           # AD
+        (31, "Supplier Code"),     # AE
+    ]
+    for col_idx, header_title in insert_rmb:
+        ws_rmb.insert_cols(col_idx)
+        ws_rmb.cell(1, col_idx).value = header_title
+        ws_rmb.cell(2, col_idx).value = header_title
+        ws_rmb.column_dimensions[get_column_letter(col_idx)].width = 16
+        for r in range(1, data_end_src + 1):
+            c = ws_rmb.cell(r, col_idx)
+            c.border = copy.copy(all_border)
+            c.alignment = copy.copy(center_middle_wrap)
 
-    # 2. Sisipkan kolom tambahan secara berurutan agar posisi akhir PERSIS sesuai SOP:
-    #    Posisi akhir: J(10)=Material, K(11)=HS Code, U(21)=Total Qty,
-    #    X(24)=Price RMB, Y(25)=Total Amount RMB, Z(26)=Marks&No, AF(32)=Picture, AG(33)=Nomor VO SGS
-    insert_positions = [
+    c_E = column_index_from_string("E")
+    c_F = column_index_from_string("F")
+    c_J = column_index_from_string("J")
+    c_V = column_index_from_string("V")
+    c_W = column_index_from_string("W")
+    c_X = column_index_from_string("X")
+    c_AD = column_index_from_string("AD")
+    c_AE = column_index_from_string("AE")
+
+    for r in range(data_start, data_end_src + 1):
+        m = row_meta[r]
+        ws_rmb.cell(r, c_J).value = m["material"] if m["material"] is not None else ""
+        ws_rmb.cell(r, c_V).value = m["price_rmb"] if m["price_rmb"] is not None else ""
+        ws_rmb.cell(r, c_X).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
+        ws_rmb.cell(r, c_AE).value = ws_rmb.cell(r, c_E).value
+
+    # Merge V dan W mengikuti kelompok Short name di F (pisah jika harga berbeda)
+    rmb_conflicts = []
+    r = data_start
+    while r <= data_end_src:
+        sn = ws_rmb.cell(r, c_F).value
+        sn_str = str(sn).strip() if sn is not None else ""
+        if not sn_str:
+            ws_rmb.cell(r, c_W).value = f"=V{r}*S{r}"
+            r += 1
+            continue
+
+        end_sn = r
+        while end_sn + 1 <= data_end_src:
+            nxt = ws_rmb.cell(end_sn + 1, c_F).value
+            if (str(nxt).strip() if nxt is not None else "") == sn_str:
+                end_sn += 1
+            else:
+                break
+
+        prices = {str(ws_rmb.cell(rr, c_V).value).strip() for rr in range(r, end_sn + 1)}
+        if len(prices) > 1:
+            rmb_conflicts.append(f"[RMB] Baris {r}–{end_sn} ({sn_str}): harga berbeda {sorted(prices)}")
+
+        sub_r = r
+        while sub_r <= end_sn:
+            sub_p = str(ws_rmb.cell(sub_r, c_V).value).strip()
+            sub_end = sub_r
+            while sub_end + 1 <= end_sn and str(ws_rmb.cell(sub_end + 1, c_V).value).strip() == sub_p:
+                sub_end += 1
+
+            if sub_end > sub_r:
+                ws_rmb.merge_cells(start_row=sub_r, start_column=c_V, end_row=sub_end, end_column=c_V)
+                ws_rmb.merge_cells(start_row=sub_r, start_column=c_W, end_row=sub_end, end_column=c_W)
+                ws_rmb.cell(sub_r, c_W).value = f"=V{sub_r}*SUM(S{sub_r}:S{sub_end})"
+            else:
+                ws_rmb.cell(sub_r, c_W).value = f"=V{sub_r}*S{sub_r}"
+            sub_r = sub_end + 1
+        r = end_sn + 1
+
+    # Salin picture dari C ke AD (gambar asli di C tetap ada)
+    col_AD_0 = c_AD - 1
+    pic_ad = 0
+    for img_info in cached_images:
+        if hasattr(img_info["anchor"], "_from") and img_info["anchor"]._from.col == col_C_0:
+            ws_rmb.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AD_0 - col_C_0)))
+            pic_ad += 1
+
+    if t_row_src:
+        ws_rmb.cell(t_row_src, c_W).value = f"=SUM(W{data_start}:W{data_end_src})"
+        ws_rmb.cell(t_row_src, c_W).border = copy.copy(all_border)
+        ws_rmb.cell(t_row_src, c_W).alignment = copy.copy(center_middle_wrap)
+
+    # ------------------------------------------
+    # SHEET 2: {src} RMB SIMPLE
+    # ------------------------------------------
+    ws_smp = wb.create_sheet(title=simple_name)
+    copy_sheet_exact(ws_src, ws_smp, cached_images)
+
+    insert_simple = [
         (10, "Material"),          # J
         (11, "HS Code"),           # K
         (21, "Total Qty"),         # U
@@ -324,151 +415,110 @@ def build_rmb_simple_workbook(gabung_bytes):
         (32, "Picture"),           # AF
         (33, "Nomor VO SGS"),      # AG
     ]
+    for col_idx, header_title in insert_simple:
+        ws_smp.insert_cols(col_idx)
+        ws_smp.cell(1, col_idx).value = header_title
+        ws_smp.cell(2, col_idx).value = header_title
+        ws_smp.column_dimensions[get_column_letter(col_idx)].width = 16
+        for r in range(1, data_end_src + 1):
+            c = ws_smp.cell(r, col_idx)
+            c.border = copy.copy(all_border)
+            c.alignment = copy.copy(center_middle_wrap)
 
-    # Sisipkan kolom satu per satu dari kiri ke kanan (header diisi & diberi border)
-    for col_idx, header_title in insert_positions:
-        ws.insert_cols(col_idx)
-        ws.cell(1, col_idx).value = header_title
-        ws.cell(2, col_idx).value = header_title
-        ws.column_dimensions[get_column_letter(col_idx)].width = 16
-
-    # 3. Format header baris 1 dan 2 sesuai SOP (background hitam, tulisan putih)
+    # Header baris 1 & 2 hitam-putih pada kolom wajib SOP
     black_header_cols = ["A", "B", "C", "D", "F", "J", "K", "U", "X", "Y", "Z", "AF"]
     for col_ltr in black_header_cols:
         c_idx = column_index_from_string(col_ltr)
         for hr in (1, 2):
-            cell = ws.cell(hr, c_idx)
+            cell = ws_smp.cell(hr, c_idx)
             cell.fill = copy.copy(header_black_fill)
             cell.font = copy.copy(header_white_font)
             cell.border = copy.copy(all_border)
             cell.alignment = copy.copy(center_middle_wrap)
 
-    # All Borders + Center + Middle + Wrap Text untuk kolom tambahan (header & data)
-    added_col_indices = [idx for idx, _ in insert_positions]
-    for c_idx in added_col_indices:
-        for r in range(1, data_end + 1):
-            cell = ws.cell(r, c_idx)
-            cell.border = copy.copy(all_border)
-            cell.alignment = copy.copy(center_middle_wrap)
+    s_F = column_index_from_string("F")
+    s_J = column_index_from_string("J")
+    s_K = column_index_from_string("K")
+    s_U = column_index_from_string("U")
+    s_X = column_index_from_string("X")
+    s_Y = column_index_from_string("Y")
+    s_Z = column_index_from_string("Z")
+    s_AF = column_index_from_string("AF")
+    s_AG = column_index_from_string("AG")
 
-    # 4. Isi kolom F, J, K, U, X, Y, Z, AG per baris data
-    col_F = column_index_from_string("F")
-    col_J = column_index_from_string("J")
-    col_K = column_index_from_string("K")
-    col_U = column_index_from_string("U")
-    col_X = column_index_from_string("X")
-    col_Y = column_index_from_string("Y")
-    col_Z = column_index_from_string("Z")
-    col_AG = column_index_from_string("AG")
-
-    for r in range(data_start, data_end + 1):
-        meta = row_meta[r]
-
-        # F: Short name <- AH (Nama Simple)
-        if meta["nama_simple"] not in (None, ""):
-            ws.cell(r, col_F).value = meta["nama_simple"]
-
-        # J: Material <- AI
-        ws.cell(r, col_J).value = meta["material"] if meta["material"] is not None else ""
-
-        # K: HS Code <- AL (pertahankan leading zero sebagai teks)
-        hs_val = meta["hs_code"]
-        if hs_val not in (None, ""):
-            hs_cell = ws.cell(r, col_K)
-            hs_cell.value = str(hs_val).strip()
-            hs_cell.number_format = "@"
+    for r in range(data_start, data_end_src + 1):
+        m = row_meta[r]
+        if m["nama_simple"] not in (None, ""):
+            ws_smp.cell(r, s_F).value = m["nama_simple"]
+        ws_smp.cell(r, s_J).value = m["material"] if m["material"] is not None else ""
+        if m["hs_code"] not in (None, ""):
+            hc = ws_smp.cell(r, s_K)
+            hc.value = str(m["hs_code"]).strip()
+            hc.number_format = "@"
         else:
-            ws.cell(r, col_K).value = ""
+            ws_smp.cell(r, s_K).value = ""
+        ws_smp.cell(r, s_X).value = m["price_rmb"] if m["price_rmb"] is not None else ""
+        ws_smp.cell(r, s_Z).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
+        ws_smp.cell(r, s_AG).value = ""
 
-        # X: Price RMB <- AM
-        ws.cell(r, col_X).value = meta["price_rmb"] if meta["price_rmb"] is not None else ""
-
-        # Z: Marks&No <- CONCATENATE(" COMSTAR ", A, " BOX NO ", B)
-        ws.cell(r, col_Z).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
-
-        # AG: Nomor VO SGS (kosong jika tidak tersedia)
-        ws.cell(r, col_AG).value = ""
-
-    # 5. Merge vertikal F, U, X, Y berdasarkan kelompok Nama Simple yang sama
-    #    (jika harga berbeda dalam Nama Simple yang sama, pisah kelompok & catat peringatan)
-    price_conflicts = []
+    # Merge vertikal F, U, X, Y mengikuti Nama Simple (pisah jika harga berbeda)
+    simple_conflicts = []
     r = data_start
-    while r <= data_end:
-        name_val = ws.cell(r, col_F).value
-        name_str = str(name_val).strip() if name_val is not None else ""
-        price_val = ws.cell(r, col_X).value
-
-        if not name_str:
-            # Jangan merge kelompok yang Nama Simple-nya kosong
-            ws.cell(r, col_U).value = f"=T{r}"
-            ws.cell(r, col_Y).value = f"=X{r}*T{r}"
+    while r <= data_end_src:
+        nv = ws_smp.cell(r, s_F).value
+        nv_str = str(nv).strip() if nv is not None else ""
+        if not nv_str:
+            ws_smp.cell(r, s_U).value = f"=T{r}"
+            ws_smp.cell(r, s_Y).value = f"=X{r}*T{r}"
             r += 1
             continue
 
-        # Cari rentang baris berurutan dengan Nama Simple sama
-        end_name = r
-        while end_name + 1 <= data_end:
-            next_name = ws.cell(end_name + 1, col_F).value
-            if (str(next_name).strip() if next_name is not None else "") == name_str:
-                end_name += 1
+        end_nv = r
+        while end_nv + 1 <= data_end_src:
+            nxt = ws_smp.cell(end_nv + 1, s_F).value
+            if (str(nxt).strip() if nxt is not None else "") == nv_str:
+                end_nv += 1
             else:
                 break
 
-        # Cek apakah dalam rentang Nama Simple tersebut ada harga berbeda
-        prices_in_group = {
-            str(ws.cell(rr, col_X).value).strip()
-            for rr in range(r, end_name + 1)
-        }
-        if len(prices_in_group) > 1:
-            price_conflicts.append(f"Baris {r}–{end_name} ({name_str}): harga berbeda {sorted(prices_in_group)}")
+        prices = {str(ws_smp.cell(rr, s_X).value).strip() for rr in range(r, end_nv + 1)}
+        if len(prices) > 1:
+            simple_conflicts.append(f"[RMB SIMPLE] Baris {r}–{end_nv} ({nv_str}): harga berbeda {sorted(prices)}")
 
-        # Merge dipisah berdasarkan kombinasi (Nama Simple, Price RMB)
         sub_r = r
-        while sub_r <= end_name:
-            sub_price = str(ws.cell(sub_r, col_X).value).strip()
+        while sub_r <= end_nv:
+            sub_p = str(ws_smp.cell(sub_r, s_X).value).strip()
             sub_end = sub_r
-            while sub_end + 1 <= end_name:
-                nxt_price = str(ws.cell(sub_end + 1, col_X).value).strip()
-                if nxt_price == sub_price:
-                    sub_end += 1
-                else:
-                    break
+            while sub_end + 1 <= end_nv and str(ws_smp.cell(sub_end + 1, s_X).value).strip() == sub_p:
+                sub_end += 1
 
             if sub_end > sub_r:
-                ws.merge_cells(start_row=sub_r, start_column=col_F, end_row=sub_end, end_column=col_F)
-                ws.merge_cells(start_row=sub_r, start_column=col_U, end_row=sub_end, end_column=col_U)
-                ws.merge_cells(start_row=sub_r, start_column=col_X, end_row=sub_end, end_column=col_X)
-                ws.merge_cells(start_row=sub_r, start_column=col_Y, end_row=sub_end, end_column=col_Y)
-                ws.cell(sub_r, col_U).value = f"=SUM(T{sub_r}:T{sub_end})"
-                ws.cell(sub_r, col_Y).value = f"=X{sub_r}*SUM(T{sub_r}:T{sub_end})"
+                ws_smp.merge_cells(start_row=sub_r, start_column=s_F, end_row=sub_end, end_column=s_F)
+                ws_smp.merge_cells(start_row=sub_r, start_column=s_U, end_row=sub_end, end_column=s_U)
+                ws_smp.merge_cells(start_row=sub_r, start_column=s_X, end_row=sub_end, end_column=s_X)
+                ws_smp.merge_cells(start_row=sub_r, start_column=s_Y, end_row=sub_end, end_column=s_Y)
+                ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_end})"
+                ws_smp.cell(sub_r, s_Y).value = f"=X{sub_r}*SUM(T{sub_r}:T{sub_end})"
             else:
-                ws.cell(sub_r, col_U).value = f"=SUM(T{sub_r}:T{sub_r})"
-                ws.cell(sub_r, col_Y).value = f"=X{sub_r}*T{sub_r}"
-
+                ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_r})"
+                ws_smp.cell(sub_r, s_Y).value = f"=X{sub_r}*T{sub_r}"
             sub_r = sub_end + 1
+        r = end_nv + 1
 
-        r = end_name + 1
-
-    # 6. Salin seluruh picture dari kolom C (index 2) ke kolom AF (index 31)
-    #    Picture asli di kolom C tetap dipertahankan.
-    col_C_0 = 2
-    col_AF_0 = column_index_from_string("AF") - 1
-    pic_copied_count = 0
+    # Salin picture dari C ke AF (gambar asli di C tetap ada)
+    col_AF_0 = s_AF - 1
+    pic_af = 0
     for img_info in cached_images:
-        anchor = img_info["anchor"]
-        if hasattr(anchor, "_from") and anchor._from.col == col_C_0:
-            ws.add_image(
-                build_image_from_cache(img_info, row_offset=0, col_offset=(col_AF_0 - col_C_0))
-            )
-            pic_copied_count += 1
+        if hasattr(img_info["anchor"], "_from") and img_info["anchor"]._from.col == col_C_0:
+            ws_smp.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AF_0 - col_C_0)))
+            pic_af += 1
 
-    # 7. Hitung total kolom tambahan U dan Y pada baris TOTAL
-    if t_row:
-        ws.cell(t_row, col_U).value = f"=SUM(U{data_start}:U{data_end})"
-        ws.cell(t_row, col_Y).value = f"=SUM(Y{data_start}:Y{data_end})"
-        for c_idx in (col_U, col_Y):
-            ws.cell(t_row, c_idx).border = copy.copy(all_border)
-            ws.cell(t_row, c_idx).alignment = copy.copy(center_middle_wrap)
+    if t_row_src:
+        ws_smp.cell(t_row_src, s_U).value = f"=SUM(U{data_start}:U{data_end_src})"
+        ws_smp.cell(t_row_src, s_Y).value = f"=SUM(Y{data_start}:Y{data_end_src})"
+        for c_idx in (s_U, s_Y):
+            ws_smp.cell(t_row_src, c_idx).border = copy.copy(all_border)
+            ws_smp.cell(t_row_src, c_idx).alignment = copy.copy(center_middle_wrap)
 
     out_buf = io.BytesIO()
     wb.save(out_buf)
@@ -476,10 +526,13 @@ def build_rmb_simple_workbook(gabung_bytes):
 
     stats = {
         "source_sheet": src_sheet_name,
-        "data_rows": data_end - data_start + 1,
+        "rmb_sheet": rmb_name,
+        "simple_sheet": simple_name,
+        "data_rows": data_end_src - data_start + 1,
         "images_c": sum(1 for im in cached_images if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
-        "images_af": pic_copied_count,
-        "price_conflicts": price_conflicts,
+        "images_ad": pic_ad,
+        "images_af": pic_af,
+        "conflicts": rmb_conflicts + simple_conflicts,
     }
     return out_buf, stats
 
@@ -507,7 +560,7 @@ with st.sidebar:
 # ==========================================
 tab1, tab2 = st.tabs([
     "1️⃣ Tahap 1: Penggabungan Saja (Urut A-B-C)",
-    "2️⃣ Tahap 2: Sheet RMB SIMPLE (Sesuai SOP)"
+    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP)"
 ])
 
 with tab1:
@@ -552,11 +605,11 @@ with tab1:
                 st.code(traceback.format_exc())
 
 with tab2:
-    st.subheader("2️⃣ Proses Sheet RMB SIMPLE (Sesuai SOP)")
+    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (Sesuai SOP)")
     st.write(
         "Mengambil file gabungan dari **Tahap 1** (otomatis tersimpan) atau upload manual, "
-        "lalu membuat sheet **`RMB SIMPLE`** sesuai ketentuan kolom, warna header hitam-putih, "
-        "rumus, merge vertikal, dan salinan gambar kolom **C → AF**."
+        "lalu membuat **2 sheet baru**: **`{sheet} RMB`** dan **`{sheet} RMB SIMPLE`** "
+        "sesuai seluruh ketentuan kolom, rumus, warna header, merge vertikal, dan salinan gambar."
     )
 
     sumber_t2 = st.radio(
@@ -583,24 +636,24 @@ with tab2:
 
     out_name_2 = st.text_input("Nama File Output Akhir (tanpa .xlsx)", value="SIMPLE_DOC_RMB_SIMPLE_FINAL", key="out2")
 
-    if st.button("✨ Buat Sheet RMB SIMPLE", type="primary", use_container_width=True):
+    if st.button("✨ Buat 2 Sheet (RMB & RMB SIMPLE)", type="primary", use_container_width=True):
         if not gabung_bytes:
             st.warning("File gabungan belum tersedia.")
         else:
             try:
-                with st.spinner("Membuat sheet RMB SIMPLE sesuai SOP..."):
-                    out_final, stats = build_rmb_simple_workbook(gabung_bytes)
+                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP..."):
+                    out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
 
                 st.success(
-                    f"✅ Sheet **RMB SIMPLE** selesai dibuat dari `{stats['source_sheet']}` "
-                    f"({stats['data_rows']} baris data | Picture kolom C: **{stats['images_c']}**, "
-                    f"kolom AF: **{stats['images_af']}**)."
+                    f"✅ 2 Sheet berhasil dibuat dari `{stats['source_sheet']}`:\n"
+                    f"- **`{stats['rmb_sheet']}`** (Picture C: **{stats['images_c']}**, AD: **{stats['images_ad']}**)\n"
+                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AF: **{stats['images_af']}**)"
                 )
-                if stats["price_conflicts"]:
+                if stats["conflicts"]:
                     st.warning(
-                        "⚠️ Ditemukan kelompok dengan **Nama Simple sama tetapi harga berbeda** "
+                        "⚠️ Ditemukan kelompok dengan **Nama Simple / Short name sama tetapi harga berbeda** "
                         "(merge dipisahkan otomatis per harga untuk konfirmasi):\n\n"
-                        + "\n".join(f"- {c}" for c in stats["price_conflicts"])
+                        + "\n".join(f"- {c}" for c in stats["conflicts"])
                     )
                 st.download_button(
                     label=f"⬇️ Download {out_name_2}.xlsx",
