@@ -127,6 +127,20 @@ def get_col_val_safe(ws, row_idx, col_letter):
     return None
 
 
+def get_col_val_merged_safe(ws, row_idx, col_letter):
+    """Membaca nilai sel; jika kosong karena ter-merge vertikal, ambil dari sel paling atas merge."""
+    c_idx = column_index_from_string(col_letter)
+    if c_idx > ws.max_column:
+        return None
+    val = ws.cell(row_idx, c_idx).value
+    if val not in (None, ""):
+        return val
+    for mr in ws.merged_cells.ranges:
+        if mr.min_col <= c_idx <= mr.max_col and mr.min_row <= row_idx <= mr.max_row:
+            return ws.cell(mr.min_row, mr.min_col).value
+    return None
+
+
 def is_numeric_price(val):
     if val is None or val == "":
         return False
@@ -292,7 +306,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
       - Y <- X*T (atau X*SUM(T_start:T_end)) merge ikut F/X
       - Z <- CONCATENATE(" COMSTAR ", A, " BOX NO ", B)
       - AF <- copy picture dari C
-      - AG <- AM (Nomor VO SGS, merge jika sama & berurutan)
+      - AG <- AM (Nomor VO SGS, merge jika sama & berurutan; baca aman sel ter-merge)
     """
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
     src_sheet_name = wb.sheetnames[-1]
@@ -319,19 +333,20 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     col_C_0 = 2
 
     # Baca sumber data sebelum penyisipan kolom baru
+    # Catatan: jika di file sumber posisi Nomor VO SGS ada di kolom lain (mis. AE), ubah "AM" di bawah.
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
-        val_z = get_col_val_safe(ws_src, r, "Z")
-        val_aa = get_col_val_safe(ws_src, r, "AA")
-        val_af = get_col_val_safe(ws_src, r, "AF")
+        val_z = get_col_val_merged_safe(ws_src, r, "Z")
+        val_aa = get_col_val_merged_safe(ws_src, r, "AA")
+        val_af = get_col_val_merged_safe(ws_src, r, "AF")
         val_s = get_col_val_safe(ws_src, r, "S")
         price_chosen = val_af if is_numeric_price(val_af) else val_s
         row_meta[r] = {
             "nama_simple": val_z if val_z not in (None, "") else "",
             "material": val_aa,
             "price_rmb": price_chosen,
-            "hs_code": get_col_val_safe(ws_src, r, "AK"),
-            "vo_sgs": get_col_val_safe(ws_src, r, "AM"),
+            "hs_code": get_col_val_merged_safe(ws_src, r, "AK"),
+            "vo_sgs": get_col_val_merged_safe(ws_src, r, "AM"),
         }
 
     # ------------------------------------------
@@ -574,6 +589,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     wb.save(out_buf)
     out_buf.seek(0)
 
+    vo_filled = sum(1 for r in range(data_start, data_end_src + 1) if row_meta[r]["vo_sgs"] not in (None, ""))
     stats = {
         "source_sheet": src_sheet_name,
         "rmb_sheet": rmb_name,
@@ -582,6 +598,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         "images_c": sum(1 for im in cached_images if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
         "images_ad": pic_ad,
         "images_af": pic_af,
+        "vo_filled": vo_filled,
         "conflicts": rmb_conflicts + simple_conflicts,
     }
     return out_buf, stats
@@ -697,7 +714,7 @@ with tab2:
                 st.success(
                     f"✅ 2 Sheet berhasil dibuat dari `{stats['source_sheet']}`:\n"
                     f"- **`{stats['rmb_sheet']}`** (Picture C: **{stats['images_c']}**, AD: **{stats['images_ad']}**)\n"
-                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AF: **{stats['images_af']}**)"
+                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AF: **{stats['images_af']}** | VO SGS terisi: **{stats['vo_filled']}** baris)"
                 )
                 if stats["conflicts"]:
                     st.warning(
