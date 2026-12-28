@@ -163,6 +163,27 @@ def extract_suffix_label(filename, fallback_idx):
     return m2.group(1).upper() if m2 else chr(65 + fallback_idx)
 
 
+def build_output_filename(container_files):
+    """Membuat nama file output otomatis dari file yang diupload, mis. MAHEERA344A + MAHEERA344B -> MAHEERA344AB."""
+    if not container_files:
+        return ""
+    file_items = []
+    for idx, f in enumerate(container_files):
+        stem = re.sub(r'\.xlsx$', '', f.name, flags=re.IGNORECASE)
+        stem = re.sub(r'\s*(test|final|copy)\s*$', '', stem, flags=re.IGNORECASE).strip()
+        m = re.search(r'^([A-Za-z]+\d+)([A-Za-z])\b', stem)
+        if m:
+            base, suffix = m.group(1).upper(), m.group(2).upper()
+        else:
+            suffix = extract_suffix_label(f.name, idx)
+            base = re.sub(r'[A-Za-z]$', '', stem).strip().upper() or stem.upper()
+        file_items.append((suffix, base, f.name.lower()))
+    file_items.sort(key=lambda x: (x[0], x[2]))
+    base_name = file_items[0][1]
+    suffixes = "".join(item[0] for item in file_items)
+    return f"{base_name}{suffixes}"
+
+
 def get_col_val_merged_safe(ws, row_idx, col_letter):
     """Membaca nilai sel; jika kosong karena ter-merge vertikal, ambil dari sel paling atas merge."""
     c_idx = column_index_from_string(col_letter)
@@ -667,6 +688,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     s_AG = column_index_from_string("AG")
     s_AH = column_index_from_string("AH")
 
+    vo_filled = 0
     for r in range(data_start, data_end_src + 1):
         m = row_meta[r]
         if m["nama_simple"] != "":
@@ -687,7 +709,12 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         else:
             ws_smp.cell(r, s_Y).value = f"=ROUND(W{r}*47.5%,2)"
         ws_smp.cell(r, s_AA).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
-        ws_smp.cell(r, s_AH).value = str(m["vo_sgs"]).strip() if m["vo_sgs"] not in (None, "") else ""
+        vo_am = get_col_val_merged_safe(ws_smp, r, "AM")
+        if vo_am not in (None, ""):
+            ws_smp.cell(r, s_AH).value = str(vo_am).strip()
+            vo_filled += 1
+        else:
+            ws_smp.cell(r, s_AH).value = ""
 
     simple_conflicts = []
     merge_follow_f = [s_C, s_D, s_E, s_F, s_G, s_H, s_I, s_K, s_U, s_Y, s_Z]
@@ -768,7 +795,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     wb.save(out_buf)
     out_buf.seek(0)
 
-    vo_filled = sum(1 for r in range(data_start, data_end_src + 1) if row_meta[r]["vo_sgs"] not in (None, ""))
     stats = {
         "source_sheet": src_sheet_name,
         "rmb_sheet": rmb_name,
@@ -824,11 +850,12 @@ with tab1:
         accept_multiple_files=True,
         key="containers_v2"
     )
+    default_out_name = build_output_filename(container_files)
     out_name_1 = st.text_input(
-        "Nama File Output (dipakai juga di Tahap 2 jika otomatis, tanpa .xlsx)",
-        value="MAHEERA344AB_GABUNGAN",
-        key="out1"
-    ).strip() or "MAHEERA344AB_GABUNGAN"
+        "Nama File Output (otomatis dari file yang diupload, dipakai juga di Tahap 2, tanpa .xlsx)",
+        value=default_out_name,
+        key=f"out1_{default_out_name}"
+    ).strip() or default_out_name or "OUTPUT"
 
     if st.button("🚀 Jalankan Penggabungan", type="primary", use_container_width=True):
         if len(container_files) < 2:
