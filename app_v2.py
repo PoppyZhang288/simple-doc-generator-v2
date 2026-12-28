@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + urut A-B-C + TOTAL gabungan, lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP terbaru.")
+st.caption("Alur terpisah: (1) Penggabungan file asli secara utuh + urut A-B-C + TOTAL gabungan, lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v3.")
 
 
 # ==========================================
@@ -272,21 +272,22 @@ def build_combined_ab_workbook(container_files):
 # ==========================================
 def build_two_rmb_sheets_workbook(gabung_bytes):
     """
-    SOP Terbaru (2):
+    SOP Terbaru (3):
     Sheet 1: {src} RMB
       - Tambah kolom di baris 2: J(Material), V(Price RMB), W(Total Amount RMB),
         X(Marks&No), AD(Picture dari C), AE(Supplier Code dari E)
-      - F <- AF (Nama Simple), J <- AG (Material),
-        V <- AF (jika ada harga) else T (price rmb asli),
-        W <- V*S (atau V*SUM(S_start:S_end)),
-        X <- CONCATENATE(" COMSTAR ", A, " BOX NO ", B)
+      - F <- Z (Nama Simple)
+      - J <- AA (Material)
+      - V <- AF (jika ada harga) else S (price rmb asli)
+      - W <- V*S (atau V*SUM(S_start:S_end))
+      - X <- CONCATENATE(" COMSTAR ", A, " BOX NO ", B)
       - Merge F, J, V, W mengikuti kelompok Nama Simple (pisah jika harga berbeda)
 
     Sheet 2: {src} RMB SIMPLE
       - Lanjutan dari {src} RMB dengan tambah kolom di baris 2:
         K(HS Code), U(Total Qty), AG(Nomor VO SGS)
       - Header baris 1-2 hitam-putih pada: A, B, C, D, F, J, K, U, X, Y, Z, AF
-      - K <- AK (HS Code, pertahankan leading zero)
+      - K <- AK (HS Code, pertahankan leading zero, merge ikut F)
       - U <- SUM(T_start:T_end) merge ikut F
       - Y <- X*T (atau X*SUM(T_start:T_end)) merge ikut F/X
       - Z <- CONCATENATE(" COMSTAR ", A, " BOX NO ", B)
@@ -320,12 +321,14 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     # Baca sumber data sebelum penyisipan kolom baru
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
+        val_z = get_col_val_safe(ws_src, r, "Z")
+        val_aa = get_col_val_safe(ws_src, r, "AA")
         val_af = get_col_val_safe(ws_src, r, "AF")
-        val_t = get_col_val_safe(ws_src, r, "T")
-        price_chosen = val_af if is_numeric_price(val_af) else val_t
+        val_s = get_col_val_safe(ws_src, r, "S")
+        price_chosen = val_af if is_numeric_price(val_af) else val_s
         row_meta[r] = {
-            "nama_simple": val_af if val_af not in (None, "") else "",
-            "material": get_col_val_safe(ws_src, r, "AG"),
+            "nama_simple": val_z if val_z not in (None, "") else "",
+            "material": val_aa,
             "price_rmb": price_chosen,
             "hs_code": get_col_val_safe(ws_src, r, "AK"),
             "vo_sgs": get_col_val_safe(ws_src, r, "AQ"),
@@ -347,7 +350,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     ]
     for col_idx, header_title in insert_rmb:
         ws_rmb.insert_cols(col_idx)
-        ws_rmb.cell(2, col_idx).value = header_title  # Header ditambahkan di baris 2
+        ws_rmb.cell(2, col_idx).value = header_title
         ws_rmb.column_dimensions[get_column_letter(col_idx)].width = 16
         for r in range(1, data_end_src + 1):
             c = ws_rmb.cell(r, col_idx)
@@ -444,7 +447,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     ]
     for col_idx, header_title in insert_simple:
         ws_smp.insert_cols(col_idx)
-        ws_smp.cell(2, col_idx).value = header_title  # Header ditambahkan di baris 2
+        ws_smp.cell(2, col_idx).value = header_title
         ws_smp.column_dimensions[get_column_letter(col_idx)].width = 16
         for r in range(1, data_end_src + 1):
             c = ws_smp.cell(r, col_idx)
@@ -487,7 +490,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_smp.cell(r, s_Z).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
         ws_smp.cell(r, s_AG).value = str(m["vo_sgs"]).strip() if m["vo_sgs"] not in (None, "") else ""
 
-    # Merge vertikal F, J, U, X, Y mengikuti Nama Simple (pisah jika harga berbeda)
+    # Merge vertikal F, J, K, U, X, Y mengikuti Nama Simple (pisah jika harga berbeda)
     simple_conflicts = []
     r = data_start
     while r <= data_end_src:
@@ -521,6 +524,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             if sub_end > sub_r:
                 ws_smp.merge_cells(start_row=sub_r, start_column=s_F, end_row=sub_end, end_column=s_F)
                 ws_smp.merge_cells(start_row=sub_r, start_column=s_J, end_row=sub_end, end_column=s_J)
+                ws_smp.merge_cells(start_row=sub_r, start_column=s_K, end_row=sub_end, end_column=s_K)
                 ws_smp.merge_cells(start_row=sub_r, start_column=s_U, end_row=sub_end, end_column=s_U)
                 ws_smp.merge_cells(start_row=sub_r, start_column=s_X, end_row=sub_end, end_column=s_X)
                 ws_smp.merge_cells(start_row=sub_r, start_column=s_Y, end_row=sub_end, end_column=s_Y)
@@ -606,7 +610,7 @@ with st.sidebar:
 # ==========================================
 tab1, tab2 = st.tabs([
     "1️⃣ Tahap 1: Penggabungan Saja (Urut A-B-C)",
-    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP Terbaru)"
+    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP v3)"
 ])
 
 with tab1:
@@ -651,11 +655,11 @@ with tab1:
                 st.code(traceback.format_exc())
 
 with tab2:
-    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP Terbaru)")
+    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP v3)")
     st.write(
         "Mengambil file gabungan dari **Tahap 1** (otomatis tersimpan) atau upload manual, "
         "lalu membuat **2 sheet baru**: **`{sheet} RMB`** dan **`{sheet} RMB SIMPLE`** "
-        "sesuai seluruh ketentuan kolom, sumber AF/AG/AK/AQ/T, merge vertikal, header hitam-putih, dan salinan gambar."
+        "sesuai seluruh ketentuan kolom, sumber Z/AA/AF/S/AK/AQ, merge vertikal (termasuk HS Code), header hitam-putih, dan salinan gambar."
     )
 
     sumber_t2 = st.radio(
@@ -687,7 +691,7 @@ with tab2:
             st.warning("File gabungan belum tersedia.")
         else:
             try:
-                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP terbaru..."):
+                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP v3..."):
                     out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
 
                 st.success(
