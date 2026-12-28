@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v8.")
+st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai template final.")
 
 
 # ==========================================
@@ -92,7 +92,7 @@ def copy_sheet_exact(ws_src, ws_dst, cached_images):
 
 def find_total_row(ws):
     """
-    Mencari baris paling bawah sebagai batas data:
+    Mencari baris paling bawah sebagai batas data (untuk sheet container A, B, C):
     1. Prioritas utama: baris yang mengandung rumus =SUM( (meski tanpa tulisan 'TOTAL')
     2. Fallback: baris yang bertuliskan 'TOTAL'
     3. Fallback: baris tepat di atas teks VESSEL / CONTAINER NUMBER / Shipping
@@ -123,6 +123,23 @@ def find_total_row(ws):
     return None
 
 
+def find_data_total_row(ws):
+    """Mencari baris TOTAL utama tepat di bawah data (dari atas ke bawah), bukan rekap paling bawah."""
+    for r in range(3, ws.max_row + 1):
+        for c in range(1, min(ws.max_column + 1, 15)):
+            val = ws.cell(r, c).value
+            if isinstance(val, str) and val.strip().upper() == "TOTAL":
+                return r
+        has_sum = any(
+            isinstance(ws.cell(r, c).value, str)
+            and ws.cell(r, c).value.strip().upper().startswith("=SUM(")
+            for c in range(1, ws.max_column + 1)
+        )
+        if has_sum:
+            return r
+    return None
+
+
 def make_unique_sheet_name(base_name, existing_names):
     """Memastikan nama sheet unik dan maksimal 31 karakter."""
     clean = re.sub(r'[\[\]\*\?/\\:]', '_', str(base_name)).strip()
@@ -144,13 +161,6 @@ def extract_suffix_label(filename, fallback_idx):
         return m.group(1).upper()
     m2 = re.search(r'([A-Za-z])$', stem)
     return m2.group(1).upper() if m2 else chr(65 + fallback_idx)
-
-
-def get_col_val_safe(ws, row_idx, col_letter):
-    c_idx = column_index_from_string(col_letter)
-    if c_idx <= ws.max_column:
-        return ws.cell(row_idx, c_idx).value
-    return None
 
 
 def get_col_val_merged_safe(ws, row_idx, col_letter):
@@ -485,7 +495,8 @@ def build_combined_ab_workbook(container_files):
 
 
 # ==========================================
-# TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE) - SOP v8
+# TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE)
+# SESUAI MAHEERA344AB_template.xlsx
 # ==========================================
 def build_two_rmb_sheets_workbook(gabung_bytes):
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
@@ -514,27 +525,30 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     header_rows = 2
     data_start = header_rows + 1
-    t_row_src = find_total_row(ws_src)
+    # Gunakan find_data_total_row agar berhenti tepat di baris TOTAL data (tidak melebar ke rekap bawah)
+    t_row_src = find_data_total_row(ws_src)
     data_end_src = (t_row_src - 1) if t_row_src else ws_src.max_row
     col_C_0 = 2
 
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
-        val_z = get_col_val_merged_safe(ws_src, r, "Z")
-        val_aa = get_col_val_merged_safe(ws_src, r, "AA")
-        val_af = get_col_val_merged_safe(ws_src, r, "AF")
+        val_z = get_col_val_merged_safe(ws_src, r, "Z")    # Simple Doc
+        val_aa = get_col_val_merged_safe(ws_src, r, "AA")  # Material
+        val_ae = get_col_val_merged_safe(ws_src, r, "AE")  # HS CODE
+        val_af = get_col_val_merged_safe(ws_src, r, "AF")  # Price
+        val_ad = get_col_val_merged_safe(ws_src, r, "AD")  # Simple Doc SGS / VO
         has_af_price = is_numeric_price(val_af)
         row_meta[r] = {
             "nama_simple": val_z if val_z not in (None, "") else "",
             "material": val_aa,
             "has_af_price": has_af_price,
             "af_price": val_af,
-            "hs_code": get_col_val_merged_safe(ws_src, r, "AK"),
-            "vo_sgs": get_col_val_merged_safe(ws_src, r, "AM"),
+            "hs_code": val_ae,
+            "vo_sgs": val_ad,
         }
 
     # ------------------------------------------
-    # SHEET 1: {src} RMB
+    # SHEET 1: {src} RMB (39 kolom)
     # ------------------------------------------
     ws_rmb = wb.create_sheet(title=rmb_name)
     copy_sheet_exact(ws_src, ws_rmb, cached_images)
@@ -576,7 +590,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         if m["has_af_price"]:
             ws_rmb.cell(r, c_V).value = m["af_price"]
         else:
-            ws_rmb.cell(r, c_V).value = f"=ROUND(S{r}*47.5%,2)"
+            ws_rmb.cell(r, c_V).value = f"=ROUND(T{r}*47.5%,2)"
         ws_rmb.cell(r, c_X).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
         ws_rmb.cell(r, c_AE).value = ws_rmb.cell(r, c_E).value
 
@@ -631,12 +645,8 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.cell(t_row_src, c_W).border = copy.copy(all_border)
         ws_rmb.cell(t_row_src, c_W).alignment = copy.copy(center_middle_wrap)
 
-    append_container_totals_after_yellow(
-        ws_rmb, wb, src_sheet_name, rmb_name, simple_name, rmb_insert_positions, data_end_src + 1
-    )
-
     # ------------------------------------------
-    # SHEET 2: {src} RMB SIMPLE (SOP v8)
+    # SHEET 2: {src} RMB SIMPLE (42 kolom)
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
     copy_sheet_exact(ws_src, ws_smp, cached_images)
@@ -645,12 +655,12 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         (10, "Material"),          # J
         (11, "HS Code"),           # K
         (21, "Total Qty"),         # U
-        (22, "Real Price"),        # V (SOP v8: dari kolom T)
-        (24, "Price RMB"),         # X
-        (25, "Total Amount RMB"),  # Y
-        (26, "Marks&No"),          # Z
-        (32, "Picture"),           # AF
-        (33, "Nomor VO SGS"),      # AG
+        (22, "Real Price"),        # V
+        (25, "Price RMB"),         # Y
+        (26, "Total Amount RMB"),  # Z
+        (27, "Marks&No"),          # AA
+        (33, "Picture"),           # AG
+        (34, "Nomor VO SGS"),      # AH
     ]
     for col_idx, header_title in insert_simple:
         ws_smp.insert_cols(col_idx)
@@ -664,7 +674,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     smp_insert_positions = [pos for pos, _ in insert_simple]
     shift_all_formulas_in_sheet(ws_smp, smp_insert_positions)
 
-    black_header_cols = ["A", "B", "C", "D", "F", "J", "K", "U", "X", "Y", "Z", "AF"]
+    black_header_cols = ["A", "B", "C", "D", "F", "J", "K", "U", "Y", "Z", "AA", "AG"]
     for col_ltr in black_header_cols:
         c_idx = column_index_from_string(col_ltr)
         for hr in (1, 2):
@@ -685,11 +695,11 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     s_K = column_index_from_string("K")
     s_U = column_index_from_string("U")
     s_V = column_index_from_string("V")
-    s_X = column_index_from_string("X")
     s_Y = column_index_from_string("Y")
     s_Z = column_index_from_string("Z")
-    s_AF = column_index_from_string("AF")
+    s_AA = column_index_from_string("AA")
     s_AG = column_index_from_string("AG")
+    s_AH = column_index_from_string("AH")
 
     for r in range(data_start, data_end_src + 1):
         m = row_meta[r]
@@ -703,25 +713,25 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         else:
             ws_smp.cell(r, s_K).value = ""
 
-        # V (Real Price): ambil harga dari kolom T (SOP v8)
-        ws_smp.cell(r, s_V).value = f"=T{r}"
+        # V (Real Price): ambil dari kolom W (price rmb) pada sheet RMB SIMPLE
+        ws_smp.cell(r, s_V).value = f"=W{r}"
 
         if m["has_af_price"]:
-            ws_smp.cell(r, s_X).value = m["af_price"]
+            ws_smp.cell(r, s_Y).value = m["af_price"]
         else:
-            ws_smp.cell(r, s_X).value = f"=ROUND(T{r}*47.5%,2)"
-        ws_smp.cell(r, s_Z).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
-        ws_smp.cell(r, s_AG).value = str(m["vo_sgs"]).strip() if m["vo_sgs"] not in (None, "") else ""
+            ws_smp.cell(r, s_Y).value = f"=ROUND(W{r}*47.5%,2)"
+        ws_smp.cell(r, s_AA).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
+        ws_smp.cell(r, s_AH).value = str(m["vo_sgs"]).strip() if m["vo_sgs"] not in (None, "") else ""
 
     simple_conflicts = []
-    merge_follow_f = [s_C, s_D, s_E, s_F, s_G, s_H, s_I, s_K, s_U, s_X, s_Y]
+    merge_follow_f = [s_C, s_D, s_E, s_F, s_G, s_H, s_I, s_K, s_U, s_Y, s_Z]
     r = data_start
     while r <= data_end_src:
         nv = ws_smp.cell(r, s_F).value
         nv_str = str(nv).strip() if nv is not None else ""
         if not nv_str:
             ws_smp.cell(r, s_U).value = f"=T{r}"
-            ws_smp.cell(r, s_Y).value = f"=X{r}*T{r}"
+            ws_smp.cell(r, s_Z).value = f"=Y{r}*T{r}"
             r += 1
             continue
 
@@ -733,64 +743,60 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             else:
                 break
 
-        prices = {str(ws_smp.cell(rr, s_X).value).strip() for rr in range(r, end_nv + 1)}
+        prices = {str(ws_smp.cell(rr, s_Y).value).strip() for rr in range(r, end_nv + 1)}
         if len(prices) > 1:
             simple_conflicts.append(f"[RMB SIMPLE] Baris {r}–{end_nv} ({nv_str}): harga berbeda {sorted(prices)}")
 
         sub_r = r
         while sub_r <= end_nv:
-            sub_p = str(ws_smp.cell(sub_r, s_X).value).strip()
+            sub_p = str(ws_smp.cell(sub_r, s_Y).value).strip()
             sub_end = sub_r
-            while sub_end + 1 <= end_nv and str(ws_smp.cell(sub_end + 1, s_X).value).strip() == sub_p:
+            while sub_end + 1 <= end_nv and str(ws_smp.cell(sub_end + 1, s_Y).value).strip() == sub_p:
                 sub_end += 1
 
             if sub_end > sub_r:
                 for col_m in merge_follow_f:
                     ws_smp.merge_cells(start_row=sub_r, start_column=col_m, end_row=sub_end, end_column=col_m)
                 ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_end})"
-                ws_smp.cell(sub_r, s_Y).value = f"=X{sub_r}*SUM(T{sub_r}:T{sub_end})"
+                ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*SUM(T{sub_r}:T{sub_end})"
             else:
                 ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_r})"
-                ws_smp.cell(sub_r, s_Y).value = f"=X{sub_r}*T{sub_r}"
+                ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*T{sub_r}"
             sub_r = sub_end + 1
         r = end_nv + 1
 
-    # Merge vertikal Nomor VO SGS (AG) jika sama dan berurutan
+    # Merge vertikal Nomor VO SGS (AH) jika sama dan berurutan
     r = data_start
     while r <= data_end_src:
-        vo_val = ws_smp.cell(r, s_AG).value
+        vo_val = ws_smp.cell(r, s_AH).value
         vo_str = str(vo_val).strip() if vo_val is not None else ""
         if not vo_str:
             r += 1
             continue
         vo_end = r
         while vo_end + 1 <= data_end_src:
-            nxt_vo = ws_smp.cell(vo_end + 1, s_AG).value
+            nxt_vo = ws_smp.cell(vo_end + 1, s_AH).value
             if (str(nxt_vo).strip() if nxt_vo is not None else "") == vo_str:
                 vo_end += 1
             else:
                 break
         if vo_end > r:
-            ws_smp.merge_cells(start_row=r, start_column=s_AG, end_row=vo_end, end_column=s_AG)
+            ws_smp.merge_cells(start_row=r, start_column=s_AH, end_row=vo_end, end_column=s_AH)
         r = vo_end + 1
 
-    col_AF_0 = s_AF - 1
-    pic_af = 0
+    col_AG_0 = s_AG - 1
+    pic_ag = 0
     for img_info in cached_images:
         if hasattr(img_info["anchor"], "_from") and img_info["anchor"]._from.col == col_C_0:
-            ws_smp.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AF_0 - col_C_0)))
-            pic_af += 1
+            ws_smp.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AG_0 - col_C_0)))
+            pic_ag += 1
 
     if t_row_src:
         ws_smp.cell(t_row_src, s_U).value = f"=SUM(U{data_start}:U{data_end_src})"
-        ws_smp.cell(t_row_src, s_Y).value = f"=SUM(Y{data_start}:Y{data_end_src})"
-        for c_idx in (s_U, s_Y):
+        ws_smp.cell(t_row_src, s_Z).value = f"=SUM(Z{data_start}:Z{data_end_src})"
+        for c_idx in (s_U, s_Z):
             ws_smp.cell(t_row_src, c_idx).border = copy.copy(all_border)
             ws_smp.cell(t_row_src, c_idx).alignment = copy.copy(center_middle_wrap)
-
-    append_container_totals_after_yellow(
-        ws_smp, wb, src_sheet_name, rmb_name, simple_name, smp_insert_positions, data_end_src + 1
-    )
 
     out_buf = io.BytesIO()
     wb.save(out_buf)
@@ -804,7 +810,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         "data_rows": data_end_src - data_start + 1,
         "images_c": sum(1 for im in cached_images if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
         "images_ad": pic_ad,
-        "images_af": pic_af,
+        "images_ag": pic_ag,
         "vo_filled": vo_filled,
         "conflicts": rmb_conflicts + simple_conflicts,
     }
@@ -834,7 +840,7 @@ with st.sidebar:
 # ==========================================
 tab1, tab2 = st.tabs([
     "1️⃣ Tahap 1: Penggabungan PIPL货运专用 (Urut A-B-C)",
-    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP v8)"
+    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (Template Final)"
 ])
 
 with tab1:
@@ -885,7 +891,7 @@ with tab1:
                 st.code(traceback.format_exc())
 
 with tab2:
-    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP v8)")
+    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (Template Final)")
     st.write(
         "Pilih sumber file gabungan: bisa langsung dari **Tahap 1**, "
         "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu."
@@ -924,13 +930,13 @@ with tab2:
             st.warning("File gabungan belum tersedia. Silakan upload manual atau jalankan Tahap 1 terlebih dahulu.")
         else:
             try:
-                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP v8..."):
+                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai template final..."):
                     out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
 
                 st.success(
                     f"✅ 2 Sheet berhasil dibuat dari `{stats['source_sheet']}`:\n"
                     f"- **`{stats['rmb_sheet']}`** (Picture C: **{stats['images_c']}**, AD: **{stats['images_ad']}**)\n"
-                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AF: **{stats['images_af']}** | VO SGS terisi: **{stats['vo_filled']}** baris)"
+                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AG: **{stats['images_ag']}** | VO SGS terisi: **{stats['vo_filled']}** baris)"
                 )
                 if stats["conflicts"]:
                     st.warning(
