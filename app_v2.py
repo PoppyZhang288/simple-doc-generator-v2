@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v7.")
+st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai SOP v8.")
 
 
 # ==========================================
@@ -458,7 +458,7 @@ def build_combined_ab_workbook(container_files):
 
 
 # ==========================================
-# TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE) - SOP v7
+# TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE) - SOP v8
 # ==========================================
 def build_two_rmb_sheets_workbook(gabung_bytes):
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
@@ -609,7 +609,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     )
 
     # ------------------------------------------
-    # SHEET 2: {src} RMB SIMPLE (SOP v7)
+    # SHEET 2: {src} RMB SIMPLE (SOP v8)
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
     copy_sheet_exact(ws_src, ws_smp, cached_images)
@@ -618,7 +618,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         (10, "Material"),          # J
         (11, "HS Code"),           # K
         (21, "Total Qty"),         # U
-        (22, "Real Price"),        # V (SOP v7)
+        (22, "Real Price"),        # V (SOP v8: dari kolom T)
         (24, "Price RMB"),         # X
         (25, "Total Amount RMB"),  # Y
         (26, "Marks&No"),          # Z
@@ -676,8 +676,8 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         else:
             ws_smp.cell(r, s_K).value = ""
 
-        # V (Real Price): ambil dari kolom V sheet RMB
-        ws_smp.cell(r, s_V).value = f"='{rmb_name}'!V{r}"
+        # V (Real Price): ambil harga dari kolom T (SOP v8)
+        ws_smp.cell(r, s_V).value = f"=T{r}"
 
         if m["has_af_price"]:
             ws_smp.cell(r, s_X).value = m["af_price"]
@@ -807,7 +807,7 @@ with st.sidebar:
 # ==========================================
 tab1, tab2 = st.tabs([
     "1️⃣ Tahap 1: Penggabungan PIPL货运专用 (Urut A-B-C)",
-    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP v7)"
+    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (SOP v8)"
 ])
 
 with tab1:
@@ -858,7 +858,7 @@ with tab1:
                 st.code(traceback.format_exc())
 
 with tab2:
-    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP v7)")
+    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (SOP v8)")
     st.write(
         "Pilih sumber file gabungan: bisa langsung dari **Tahap 1**, "
         "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu."
@@ -897,7 +897,7 @@ with tab2:
             st.warning("File gabungan belum tersedia. Silakan upload manual atau jalankan Tahap 1 terlebih dahulu.")
         else:
             try:
-                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP v7..."):
+                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai SOP v8..."):
                     out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
 
                 st.success(
