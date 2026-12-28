@@ -325,9 +325,9 @@ def parse_no_urut_key(val):
         return (0, 999999.0, s.upper())
 
 
-def sort_sheet_data_rows(ws_src, data_start, data_end, cached_images):
+def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
     """
-    Mengurutkan baris data sheet sumber berdasarkan:
+    Mengurutkan baris data pada sheet tujuan berdasarkan:
     1. Validasi 15: Barang SGS (kolom AD terisi) paling atas, lalu urutan kolom Y (Container product sequence)
     2. Validasi 14: Penggabungan mengikuti kolom No Urut (kolom AH)
     3. Urutan baris asli sebagai tie-breaker
@@ -335,12 +335,12 @@ def sort_sheet_data_rows(ws_src, data_start, data_end, cached_images):
     if data_end < data_start:
         return cached_images
 
-    effective_max_col = min(ws_src.max_column, 50)
+    effective_max_col = min(ws_target.max_column, 50)
     rows_snapshot = []
     for r in range(data_start, data_end + 1):
-        sgs_val = get_col_val_merged_safe(ws_src, r, "AD")
-        seq_val = get_col_val_merged_safe(ws_src, r, "Y")
-        no_urut_val = get_col_val_merged_safe(ws_src, r, "AH")
+        sgs_val = get_col_val_merged_safe(ws_target, r, "AD")
+        seq_val = get_col_val_merged_safe(ws_target, r, "Y")
+        no_urut_val = get_col_val_merged_safe(ws_target, r, "AH")
 
         is_sgs = 0 if (sgs_val not in (None, "")) else 1
         seq_rank = get_container_seq_rank(seq_val)
@@ -348,7 +348,7 @@ def sort_sheet_data_rows(ws_src, data_start, data_end, cached_images):
 
         cells_data = []
         for c in range(1, effective_max_col + 1):
-            cell = ws_src.cell(r, c)
+            cell = ws_target.cell(r, c)
             cells_data.append({
                 "value": cell.value,
                 "has_style": cell.has_style,
@@ -360,7 +360,7 @@ def sort_sheet_data_rows(ws_src, data_start, data_end, cached_images):
                 "protection": copy.copy(cell.protection) if cell.has_style else None,
             })
 
-        row_height = ws_src.row_dimensions[r].height if r in ws_src.row_dimensions else None
+        row_height = ws_target.row_dimensions[r].height if r in ws_target.row_dimensions else None
         rows_snapshot.append({
             "orig_row": r,
             "sort_key": (is_sgs, seq_rank, no_urut_key, r),
@@ -377,10 +377,10 @@ def sort_sheet_data_rows(ws_src, data_start, data_end, cached_images):
         row_offset = dst_r - orig_r
 
         if item["height"] is not None:
-            ws_src.row_dimensions[dst_r].height = item["height"]
+            ws_target.row_dimensions[dst_r].height = item["height"]
 
         for c_idx, cd in enumerate(item["cells"], start=1):
-            dst_cell = ws_src.cell(dst_r, c_idx)
+            dst_cell = ws_target.cell(dst_r, c_idx)
             val = cd["value"]
             if isinstance(val, str) and val.startswith("="):
                 val = shift_formula_rows(val, row_offset)
@@ -607,6 +607,7 @@ def build_combined_ab_workbook(container_files):
 # ==========================================
 # TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE)
 # SESUAI TEMPLATE FINAL & VALIDASI 14–15
+# (PIPL货运专用ABC tetap murni penggabungan A-B-C)
 # ==========================================
 def build_two_rmb_sheets_workbook(gabung_bytes):
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
@@ -640,16 +641,22 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     border_end_row = t_row_src if t_row_src else data_end_src
     col_C_0 = 2
 
-    # Validasi 14 & 15: Urutkan baris data sebelum membuat sheet RMB & RMB SIMPLE
-    sorted_images = sort_sheet_data_rows(ws_src, data_start, data_end_src, cached_images)
+    # ------------------------------------------
+    # SHEET 1: {src} RMB
+    # ------------------------------------------
+    ws_rmb = wb.create_sheet(title=rmb_name)
+    copy_sheet_exact(ws_src, ws_rmb, cached_images)
+    sorted_images = sort_sheet_data_rows(ws_rmb, data_start, data_end_src, cached_images)
+    ws_rmb._images = [build_image_from_cache(im, row_offset=0, col_offset=0) for im in sorted_images]
 
+    # Ambil row_meta dari ws_rmb yang SUDAH diurutkan
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
-        val_z = get_col_val_merged_safe(ws_src, r, "Z")    # Simple Doc
-        val_aa = get_col_val_merged_safe(ws_src, r, "AA")  # Material
-        val_ae = get_col_val_merged_safe(ws_src, r, "AE")  # HS CODE
-        val_af = get_col_val_merged_safe(ws_src, r, "AF")  # Price
-        val_ad = get_col_val_merged_safe(ws_src, r, "AD")  # Simple Doc SGS / VO
+        val_z = get_col_val_merged_safe(ws_rmb, r, "Z")    # Simple Doc
+        val_aa = get_col_val_merged_safe(ws_rmb, r, "AA")  # Material
+        val_ae = get_col_val_merged_safe(ws_rmb, r, "AE")  # HS CODE
+        val_af = get_col_val_merged_safe(ws_rmb, r, "AF")  # Price
+        val_ad = get_col_val_merged_safe(ws_rmb, r, "AD")  # Simple Doc SGS / VO
         has_af_price = is_numeric_price(val_af)
         row_meta[r] = {
             "nama_simple": val_z if val_z not in (None, "") else "",
@@ -659,12 +666,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             "hs_code": val_ae,
             "vo_sgs": val_ad,
         }
-
-    # ------------------------------------------
-    # SHEET 1: {src} RMB
-    # ------------------------------------------
-    ws_rmb = wb.create_sheet(title=rmb_name)
-    copy_sheet_exact(ws_src, ws_rmb, sorted_images)
 
     insert_rmb = [
         (10, "Material"),          # J
@@ -762,7 +763,9 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     # SHEET 2: {src} RMB SIMPLE
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
-    copy_sheet_exact(ws_src, ws_smp, sorted_images)
+    copy_sheet_exact(ws_src, ws_smp, cached_images)
+    sorted_images_smp = sort_sheet_data_rows(ws_smp, data_start, data_end_src, cached_images)
+    ws_smp._images = [build_image_from_cache(im, row_offset=0, col_offset=0) for im in sorted_images_smp]
 
     insert_simple = [
         (10, "Material"),          # J
@@ -905,7 +908,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     col_AG_0 = s_AG - 1
     pic_ag = 0
-    for img_info in sorted_images:
+    for img_info in sorted_images_smp:
         if hasattr(img_info["anchor"], "_from") and img_info["anchor"]._from.col == col_C_0:
             ws_smp.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AG_0 - col_C_0)))
             pic_ag += 1
@@ -926,7 +929,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         "rmb_sheet": rmb_name,
         "simple_sheet": simple_name,
         "data_rows": data_end_src - data_start + 1,
-        "images_c": sum(1 for im in sorted_images if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
+        "images_c": sum(1 for im in sorted_images_smp if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
         "images_ad": pic_ad,
         "images_ag": pic_ag,
         "vo_filled": vo_filled,
