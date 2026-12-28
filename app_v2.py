@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai template final & Validasi 14–15.")
+st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai template final & Validasi 7.2–7.3.")
 
 
 # ==========================================
@@ -291,11 +291,11 @@ def find_last_yellow_row(ws, start_row):
 
 
 # ==========================================
-# HELPER VALIDASI 14 & 15 (PENGURUTAN BARIS)
+# HELPER VALIDASI 7.2 & 7.3 (PENGELOMPOKAN & PENGURUTAN BARIS)
 # ==========================================
 def get_container_seq_rank(seq_val):
     """
-    Validasi 15: Menentukan prioritas berdasarkan 'Container product sequence' (kolom Y).
+    Validasi 7.3: Menentukan prioritas berdasarkan 'Container product sequence' (kolom Y).
     Nilai lebih kecil = posisi lebih atas.
     """
     if seq_val is None or str(seq_val).strip() == "":
@@ -315,7 +315,7 @@ def get_container_seq_rank(seq_val):
 
 
 def parse_no_urut_key(val):
-    """Validasi 14: Mengubah nilai 'No Urut' (kolom AH) menjadi kunci urutan numerik/teks."""
+    """Validasi 7.2 & 7.3: Mengubah nilai 'No Urut' (kolom AH) menjadi kunci urutan numerik/teks."""
     if val is None or str(val).strip() == "":
         return (1, 0, "")
     s = str(val).strip()
@@ -327,24 +327,39 @@ def parse_no_urut_key(val):
 
 def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
     """
-    Mengurutkan baris data pada sheet tujuan berdasarkan:
-    1. Validasi 15: Barang SGS (kolom AD terisi) paling atas, lalu urutan kolom Y (Container product sequence)
-    2. Validasi 14: Penggabungan mengikuti kolom No Urut (kolom AH)
-    3. Urutan baris asli sebagai tie-breaker
+    Mengelompokkan dan mengurutkan baris data sesuai Validasi 7.2 & 7.3:
+    1. Kelompokkan berdasarkan 'No Urut' (kolom AH). Baris kosong No Urut tetap berdiri sendiri.
+    2. Di dalam setiap kelompok, baris dengan keterangan 'penggabungan ikut ini' di kolom AI
+       ditempatkan pada posisi pertama sebagai baris utama.
+    3. Urutkan per kelompok berdasarkan:
+       - Barang SGS (kolom AD terisi di baris mana pun dalam kelompok) paling atas
+       - Container Product Sequence (kolom Y) dari baris utama kelompok
+       - No Urut terkecil hingga terbesar
     """
     if data_end < data_start:
         return cached_images
 
     effective_max_col = min(ws_target.max_column, 50)
-    rows_snapshot = []
+    groups = {}
+    group_order = []
+
     for r in range(data_start, data_end + 1):
         sgs_val = get_col_val_merged_safe(ws_target, r, "AD")
         seq_val = get_col_val_merged_safe(ws_target, r, "Y")
         no_urut_val = get_col_val_merged_safe(ws_target, r, "AH")
+        ket_ai_val = get_col_val_merged_safe(ws_target, r, "AI")
 
         is_sgs = 0 if (sgs_val not in (None, "")) else 1
-        seq_rank = get_container_seq_rank(seq_val)
+        is_primary = (
+            isinstance(ket_ai_val, str)
+            and "penggabungan ikut ini" in ket_ai_val.strip().lower()
+        )
         no_urut_key = parse_no_urut_key(no_urut_val)
+
+        if no_urut_val is not None and str(no_urut_val).strip() != "":
+            g_id = ("no_urut", str(no_urut_val).strip())
+        else:
+            g_id = ("singleton", r)
 
         cells_data = []
         for c in range(1, effective_max_col + 1):
@@ -361,14 +376,41 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
             })
 
         row_height = ws_target.row_dimensions[r].height if r in ws_target.row_dimensions else None
-        rows_snapshot.append({
+        row_item = {
             "orig_row": r,
-            "sort_key": (is_sgs, seq_rank, no_urut_key, r),
+            "is_sgs": is_sgs,
+            "is_primary": is_primary,
+            "seq_val": seq_val,
+            "no_urut_key": no_urut_key,
             "cells": cells_data,
             "height": row_height,
+        }
+
+        if g_id not in groups:
+            groups[g_id] = []
+            group_order.append(g_id)
+        groups[g_id].append(row_item)
+
+    sorted_groups = []
+    for g_id in group_order:
+        items = groups[g_id]
+        # Tempatkan baris utama ('penggabungan ikut ini' di kolom AI) di posisi pertama kelompok
+        items_sorted = sorted(items, key=lambda x: (0 if x["is_primary"] else 1, x["orig_row"]))
+        anchor_row = items_sorted[0]
+
+        group_has_sgs = 0 if any(x["is_sgs"] == 0 for x in items_sorted) else 1
+        group_seq_rank = get_container_seq_rank(anchor_row["seq_val"])
+        group_no_urut_key = anchor_row["no_urut_key"]
+        group_orig_first = min(x["orig_row"] for x in items_sorted)
+
+        sorted_groups.append({
+            "sort_key": (group_has_sgs, group_seq_rank, group_no_urut_key, group_orig_first),
+            "items": items_sorted,
         })
 
-    rows_sorted = sorted(rows_snapshot, key=lambda x: x["sort_key"])
+    sorted_groups.sort(key=lambda g: g["sort_key"])
+    rows_sorted = [item for g in sorted_groups for item in g["items"]]
+
     row_map = {}
     for idx, item in enumerate(rows_sorted):
         dst_r = data_start + idx
@@ -606,7 +648,7 @@ def build_combined_ab_workbook(container_files):
 
 # ==========================================
 # TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE)
-# SESUAI TEMPLATE FINAL & VALIDASI 14–15
+# SESUAI TEMPLATE FINAL & VALIDASI 7.2–7.3
 # (PIPL货运专用ABC tetap murni penggabungan A-B-C)
 # ==========================================
 def build_two_rmb_sheets_workbook(gabung_bytes):
@@ -1017,8 +1059,9 @@ with tab2:
     st.write(
         "Pilih sumber file gabungan: bisa langsung dari **Tahap 1**, "
         "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu. "
-        "Pengurutan otomatis mengikuti **Validasi 14** (`No Urut` kolom `AH`) dan "
-        "**Validasi 15** (barang **SGS** paling atas, lalu `Container product sequence` kolom `Y`)."
+        "Pengelompokan & pengurutan otomatis mengikuti **Validasi 7.2–7.3** "
+        "(`No Urut` kolom `AH`, baris utama `'penggabungan ikut ini'` kolom `AI`, "
+        "barang **SGS** paling atas, lalu `Container product sequence` kolom `Y`)."
     )
 
     sumber_t2 = st.radio(
@@ -1054,7 +1097,7 @@ with tab2:
             st.warning("File gabungan belum tersedia. Silakan upload manual atau jalankan Tahap 1 terlebih dahulu.")
         else:
             try:
-                with st.spinner("Mengurutkan baris (Validasi 14–15) & membuat sheet RMB serta RMB SIMPLE..."):
+                with st.spinner("Mengelompokkan & mengurutkan baris (Validasi 7.2–7.3) lalu membuat sheet RMB & RMB SIMPLE..."):
                     out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
 
                 st.success(
