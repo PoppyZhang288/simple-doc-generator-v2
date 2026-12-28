@@ -11,7 +11,7 @@ import streamlit as st
 
 st.set_page_config(page_title="Simple Doc v2 (2-Step)", page_icon="🗂️", layout="wide")
 st.title("🗂️ Simple Doc Automation v2")
-st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai template final.")
+st.caption("Alur terpisah: (1) Penggabungan khusus sheet PIPL货运专用 (urut A-B-C, rapat tanpa jarak), lalu (2) Pembuatan 2 sheet: ...RMB dan ...RMB SIMPLE sesuai template final & Validasi 14–15.")
 
 
 # ==========================================
@@ -291,6 +291,134 @@ def find_last_yellow_row(ws, start_row):
 
 
 # ==========================================
+# HELPER VALIDASI 14 & 15 (PENGURUTAN BARIS)
+# ==========================================
+def get_container_seq_rank(seq_val):
+    """
+    Validasi 15: Menentukan prioritas berdasarkan 'Container product sequence' (kolom Y).
+    Nilai lebih kecil = posisi lebih atas.
+    """
+    if seq_val is None or str(seq_val).strip() == "":
+        return 6
+    s = str(seq_val).strip().lower()
+    if "封尾" in s or "very near door" in s:
+        return 1
+    if "黄色" in s or "middle" in s:
+        return 2
+    if "橙色" in s or "orange" in s:
+        return 3
+    if "红色" in s or "deep inside" in s:
+        return 5
+    if "紫色" in s or "inside" in s:
+        return 4
+    return 6
+
+
+def parse_no_urut_key(val):
+    """Validasi 14: Mengubah nilai 'No Urut' (kolom AH) menjadi kunci urutan numerik/teks."""
+    if val is None or str(val).strip() == "":
+        return (1, 0, "")
+    s = str(val).strip()
+    try:
+        return (0, float(s), s)
+    except ValueError:
+        return (0, 999999.0, s.upper())
+
+
+def sort_sheet_data_rows(ws_src, data_start, data_end, cached_images):
+    """
+    Mengurutkan baris data sheet sumber berdasarkan:
+    1. Validasi 15: Barang SGS (kolom AD terisi) paling atas, lalu urutan kolom Y (Container product sequence)
+    2. Validasi 14: Penggabungan mengikuti kolom No Urut (kolom AH)
+    3. Urutan baris asli sebagai tie-breaker
+    Mengembalikan: (ws_temp_list_snapshot tidak diperlukan — langsung modifikasi in-place pada wb) & new_cached_images.
+    """
+    if data_end < data_start:
+        return cached_images
+
+    max_col = ws_src.max_column
+    # Batasi kolom yang disalin agar file dengan max_col=256 (kolom kosong) tetap cepat
+    effective_max_col = min(max_col, 50)
+    rows_snapshot = []
+    for r in range(data_start, data_end + 1):
+        sgs_val = get_col_val_merged_safe(ws_src, r, "AD")
+        seq_val = get_col_val_merged_safe(ws_src, r, "Y")
+        no_urut_val = get_col_val_merged_safe(ws_src, r, "AH")
+
+        is_sgs = 0 if (sgs_val not in (None, "")) else 1
+        seq_rank = get_container_seq_rank(seq_val)
+        no_urut_key = parse_no_urut_key(no_urut_val)
+
+        cells_data = []
+        for c in range(1, effective_max_col + 1):
+            cell = ws_src.cell(r, c)
+            cells_data.append({
+                "value": cell.value,
+                "has_style": cell.has_style,
+                "font": copy.copy(cell.font) if cell.has_style else None,
+                "fill": copy.copy(cell.fill) if cell.has_style else None,
+                "border": copy.copy(cell.border) if cell.has_style else None,
+                "alignment": copy.copy(cell.alignment) if cell.has_style else None,
+                "number_format": cell.number_format if cell.has_style else None,
+                "protection": copy.copy(cell.protection) if cell.has_style else None,
+            })
+
+        row_height = ws_src.row_dimensions[r].height if r in ws_src.row_dimensions else None
+        rows_snapshot.append({
+            "orig_row": r,
+            "sort_key": (is_sgs, seq_rank, no_urut_key, r),
+            "cells": cells_data,
+            "height": row_height,
+        })
+
+    rows_sorted = sorted(rows_snapshot, key=lambda x: x["sort_key"])
+    row_map = {}
+    for idx, item in enumerate(rows_sorted):
+        dst_r = data_start + idx
+        orig_r = item["orig_row"]
+        row_map[orig_r] = dst_r
+        row_offset = dst_r - orig_r
+
+        if item["height"] is not None:
+            ws_src.row_dimensions[dst_r].height = item["height"]
+
+        for c_idx, cd in enumerate(item["cells"], start=1):
+            dst_cell = ws_src.cell(dst_r, c_idx)
+            val = cd["value"]
+            if isinstance(val, str) and val.startswith("="):
+                val = shift_formula_rows(val, row_offset)
+            dst_cell.value = val
+            if cd["has_style"]:
+                dst_cell.font = cd["font"]
+                dst_cell.fill = cd["fill"]
+                dst_cell.border = cd["border"]
+                dst_cell.alignment = cd["alignment"]
+                dst_cell.number_format = cd["number_format"]
+                dst_cell.protection = cd["protection"]
+
+    # Sesuaikan posisi gambar mengikuti pemetaan baris baru
+    new_images = []
+    for img_info in cached_images:
+        anchor = copy.deepcopy(img_info["anchor"])
+        if hasattr(anchor, "_from"):
+            src_row_1 = anchor._from.row + 1
+            if src_row_1 in row_map:
+                row_offset = row_map[src_row_1] - src_row_1
+                if isinstance(anchor, OneCellAnchor):
+                    anchor._from.row += row_offset
+                elif isinstance(anchor, TwoCellAnchor):
+                    anchor._from.row += row_offset
+                    anchor.to.row += row_offset
+        new_images.append({
+            "bytes": img_info["bytes"],
+            "width": img_info["width"],
+            "height": img_info["height"],
+            "anchor": anchor,
+        })
+    return new_images
+
+
+# ==========================================
 # TAHAP 1: PENGGABUNGAN FILE A, B, C, ...
 # (HANYA SHEET PIPL货运专用 YANG DIGABUNG)
 # ==========================================
@@ -483,7 +611,7 @@ def build_combined_ab_workbook(container_files):
 
 # ==========================================
 # TAHAP 2: MEMBUAT 2 SHEET (...RMB & ...RMB SIMPLE)
-# SESUAI MAHEERA344AB_template.xlsx
+# SESUAI TEMPLATE FINAL & VALIDASI 14–15
 # ==========================================
 def build_two_rmb_sheets_workbook(gabung_bytes):
     wb = openpyxl.load_workbook(io.BytesIO(gabung_bytes), data_only=False)
@@ -517,6 +645,11 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     border_end_row = t_row_src if t_row_src else data_end_src
     col_C_0 = 2
 
+    # Validasi 14 & 15: Urutkan baris data sebelum membuat sheet RMB & RMB SIMPLE
+    # (1) SGS paling atas (kolom AD terisi), (2) Urutan Container product sequence (kolom Y),
+    # (3) Penggabungan mengikuti No Urut (kolom AH)
+    sorted_images = sort_sheet_data_rows(ws_src, data_start, data_end_src, cached_images)
+
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
         val_z = get_col_val_merged_safe(ws_src, r, "Z")    # Simple Doc
@@ -535,10 +668,10 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         }
 
     # ------------------------------------------
-    # SHEET 1: {src} RMB (39 kolom)
+    # SHEET 1: {src} RMB
     # ------------------------------------------
     ws_rmb = wb.create_sheet(title=rmb_name)
-    copy_sheet_exact(ws_src, ws_rmb, cached_images)
+    copy_sheet_exact(ws_src, ws_rmb, sorted_images)
 
     insert_rmb = [
         (10, "Material"),          # J
@@ -622,7 +755,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
 
     col_AD_0 = c_AD - 1
     pic_ad = 0
-    for img_info in cached_images:
+    for img_info in sorted_images:
         if hasattr(img_info["anchor"], "_from") and img_info["anchor"]._from.col == col_C_0:
             ws_rmb.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AD_0 - col_C_0)))
             pic_ad += 1
@@ -633,10 +766,10 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.cell(t_row_src, c_W).alignment = copy.copy(center_middle_wrap)
 
     # ------------------------------------------
-    # SHEET 2: {src} RMB SIMPLE (42 kolom)
+    # SHEET 2: {src} RMB SIMPLE
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
-    copy_sheet_exact(ws_src, ws_smp, cached_images)
+    copy_sheet_exact(ws_src, ws_smp, sorted_images)
 
     insert_simple = [
         (10, "Material"),          # J
@@ -655,295 +788,3 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_smp.column_dimensions[get_column_letter(col_idx)].width = 16
         for r in range(1, border_end_row + 1):
             c = ws_smp.cell(r, col_idx)
-            c.border = copy.copy(all_border)
-            c.alignment = copy.copy(center_middle_wrap)
-
-    smp_insert_positions = [pos for pos, _ in insert_simple]
-    shift_all_formulas_in_sheet(ws_smp, smp_insert_positions)
-
-    black_header_cols = ["A", "B", "C", "D", "F", "J", "K", "U", "Y", "Z", "AA", "AG"]
-    for col_ltr in black_header_cols:
-        c_idx = column_index_from_string(col_ltr)
-        for hr in (1, 2):
-            cell = ws_smp.cell(hr, c_idx)
-            cell.fill = copy.copy(header_black_fill)
-            cell.font = copy.copy(header_white_font)
-            cell.border = copy.copy(all_border)
-            cell.alignment = copy.copy(center_middle_wrap)
-
-    s_C = column_index_from_string("C")
-    s_D = column_index_from_string("D")
-    s_E = column_index_from_string("E")
-    s_F = column_index_from_string("F")
-    s_G = column_index_from_string("G")
-    s_H = column_index_from_string("H")
-    s_I = column_index_from_string("I")
-    s_J = column_index_from_string("J")
-    s_K = column_index_from_string("K")
-    s_U = column_index_from_string("U")
-    s_V = column_index_from_string("V")
-    s_Y = column_index_from_string("Y")
-    s_Z = column_index_from_string("Z")
-    s_AA = column_index_from_string("AA")
-    s_AG = column_index_from_string("AG")
-    s_AH = column_index_from_string("AH")
-
-    vo_filled = 0
-    for r in range(data_start, data_end_src + 1):
-        m = row_meta[r]
-        if m["nama_simple"] != "":
-            ws_smp.cell(r, s_F).value = m["nama_simple"]
-        ws_smp.cell(r, s_J).value = m["material"] if m["material"] is not None else ""
-        if m["hs_code"] not in (None, ""):
-            hc = ws_smp.cell(r, s_K)
-            hc.value = str(m["hs_code"]).strip()
-            hc.number_format = "@"
-        else:
-            ws_smp.cell(r, s_K).value = ""
-
-        # V (Real Price): ambil dari kolom W (price rmb) pada sheet RMB SIMPLE
-        ws_smp.cell(r, s_V).value = f"=W{r}"
-
-        if m["has_af_price"]:
-            ws_smp.cell(r, s_Y).value = m["af_price"]
-        else:
-            ws_smp.cell(r, s_Y).value = f"=ROUND(W{r}*47.5%,2)"
-        ws_smp.cell(r, s_AA).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
-        vo_am = get_col_val_merged_safe(ws_smp, r, "AM")
-        if vo_am not in (None, ""):
-            ws_smp.cell(r, s_AH).value = str(vo_am).strip()
-            vo_filled += 1
-        else:
-            ws_smp.cell(r, s_AH).value = ""
-
-    simple_conflicts = []
-    merge_follow_f = [s_C, s_D, s_E, s_F, s_G, s_H, s_I, s_K, s_U, s_Y, s_Z]
-    r = data_start
-    while r <= data_end_src:
-        nv = ws_smp.cell(r, s_F).value
-        nv_str = str(nv).strip() if nv is not None else ""
-        if not nv_str:
-            ws_smp.cell(r, s_U).value = f"=T{r}"
-            ws_smp.cell(r, s_Z).value = f"=Y{r}*T{r}"
-            r += 1
-            continue
-
-        end_nv = r
-        while end_nv + 1 <= data_end_src:
-            nxt = ws_smp.cell(end_nv + 1, s_F).value
-            if (str(nxt).strip() if nxt is not None else "") == nv_str:
-                end_nv += 1
-            else:
-                break
-
-        prices = {str(ws_smp.cell(rr, s_Y).value).strip() for rr in range(r, end_nv + 1)}
-        if len(prices) > 1:
-            simple_conflicts.append(f"[RMB SIMPLE] Baris {r}–{end_nv} ({nv_str}): harga berbeda {sorted(prices)}")
-
-        sub_r = r
-        while sub_r <= end_nv:
-            sub_p = str(ws_smp.cell(sub_r, s_Y).value).strip()
-            sub_end = sub_r
-            while sub_end + 1 <= end_nv and str(ws_smp.cell(sub_end + 1, s_Y).value).strip() == sub_p:
-                sub_end += 1
-
-            if sub_end > sub_r:
-                for col_m in merge_follow_f:
-                    ws_smp.merge_cells(start_row=sub_r, start_column=col_m, end_row=sub_end, end_column=col_m)
-                ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_end})"
-                ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*SUM(T{sub_r}:T{sub_end})"
-            else:
-                ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_r})"
-                ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*T{sub_r}"
-            sub_r = sub_end + 1
-        r = end_nv + 1
-
-    # Merge vertikal Nomor VO SGS (AH) jika sama dan berurutan
-    r = data_start
-    while r <= data_end_src:
-        vo_val = ws_smp.cell(r, s_AH).value
-        vo_str = str(vo_val).strip() if vo_val is not None else ""
-        if not vo_str:
-            r += 1
-            continue
-        vo_end = r
-        while vo_end + 1 <= data_end_src:
-            nxt_vo = ws_smp.cell(vo_end + 1, s_AH).value
-            if (str(nxt_vo).strip() if nxt_vo is not None else "") == vo_str:
-                vo_end += 1
-            else:
-                break
-        if vo_end > r:
-            ws_smp.merge_cells(start_row=r, start_column=s_AH, end_row=vo_end, end_column=s_AH)
-        r = vo_end + 1
-
-    col_AG_0 = s_AG - 1
-    pic_ag = 0
-    for img_info in cached_images:
-        if hasattr(img_info["anchor"], "_from") and img_info["anchor"]._from.col == col_C_0:
-            ws_smp.add_image(build_image_from_cache(img_info, row_offset=0, col_offset=(col_AG_0 - col_C_0)))
-            pic_ag += 1
-
-    if t_row_src:
-        ws_smp.cell(t_row_src, s_U).value = f"=SUM(U{data_start}:U{data_end_src})"
-        ws_smp.cell(t_row_src, s_Z).value = f"=SUM(Z{data_start}:Z{data_end_src})"
-        for c_idx in (s_U, s_Z):
-            ws_smp.cell(t_row_src, c_idx).border = copy.copy(all_border)
-            ws_smp.cell(t_row_src, c_idx).alignment = copy.copy(center_middle_wrap)
-
-    out_buf = io.BytesIO()
-    wb.save(out_buf)
-    out_buf.seek(0)
-
-    stats = {
-        "source_sheet": src_sheet_name,
-        "rmb_sheet": rmb_name,
-        "simple_sheet": simple_name,
-        "data_rows": data_end_src - data_start + 1,
-        "images_c": sum(1 for im in cached_images if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
-        "images_ad": pic_ad,
-        "images_ag": pic_ag,
-        "vo_filled": vo_filled,
-        "conflicts": rmb_conflicts + simple_conflicts,
-    }
-    return out_buf, stats
-
-
-# ==========================================
-# SIDEBAR: MASTERDATA & TEMPLATE
-# ==========================================
-with st.sidebar:
-    st.header("⚙️ Masterdata Ensiklopedia SKU")
-    master_file = st.file_uploader(
-        "Upload Ensiklopedia SKU (.xlsx / .csv) — opsional",
-        type=["xlsx", "csv"],
-        key="master_v2"
-    )
-    st.divider()
-    st.header("📄 Template (Opsional)")
-    template_file = st.file_uploader(
-        "Upload Template (.xlsx)",
-        type=["xlsx"],
-        key="tpl_v2"
-    )
-
-# ==========================================
-# MAIN: PILIH TAHAP PROSES
-# ==========================================
-tab1, tab2 = st.tabs([
-    "1️⃣ Tahap 1: Penggabungan PIPL货运专用 (Urut A-B-C)",
-    "2️⃣ Tahap 2: Sheet RMB & RMB SIMPLE (Template Final)"
-])
-
-with tab1:
-    st.subheader("1️⃣ Penggabungan Khusus Sheet `PIPL货运专用`")
-    st.write(
-        "Walaupun file memiliki banyak sheet (`SUMMARY总表`, `stuff position打印清单`, `装柜位置`, "
-        "`photo of red position+seal`, `pi`), **yang digabungkan hanya sheet `PIPL货运专用`**. "
-        "Deteksi baris bawah otomatis membaca rumus **`=SUM(`** (meski tanpa teks 'TOTAL'), "
-        "dan baris kosong otomatis dilewati agar data A → B → C menyambung rapat."
-    )
-
-    container_files = st.file_uploader(
-        "Upload file container (.xlsx) — bisa 2 file (A, B) atau lebih (A, B, C, ...)",
-        type=["xlsx"],
-        accept_multiple_files=True,
-        key="containers_v2"
-    )
-    default_out_name = build_output_filename(container_files)
-    out_name_1 = st.text_input(
-        "Nama File Output (otomatis dari file yang diupload, dipakai juga di Tahap 2, tanpa .xlsx)",
-        value=default_out_name,
-        key=f"out1_{default_out_name}"
-    ).strip() or default_out_name or "OUTPUT"
-
-    if st.button("🚀 Jalankan Penggabungan", type="primary", use_container_width=True):
-        if len(container_files) < 2:
-            st.warning("Upload minimal 2 file (.xlsx), misalnya file A dan file B.")
-        else:
-            try:
-                with st.spinner("Mengurutkan file, menyalin seluruh sheet asli, menggabungkan PIPL货运专用..."):
-                    out_buf, ab_name, total_rows, total_imgs, order_label, other_cnt = build_combined_ab_workbook(container_files)
-                    st.session_state["hasil_gabung_bytes"] = out_buf.getvalue()
-                    st.session_state["hasil_gabung_name"] = f"{out_name_1}.xlsx"
-
-                st.success(
-                    f"✅ Selesai! Urutan: **{order_label}** | Sheet gabungan **{ab_name}** "
-                    f"({total_rows} baris data rapat, **{total_imgs} gambar**, TOTAL otomatis `=SUM`). "
-                    f"Sheet lain yang disalin utuh: **{other_cnt}** sheet."
-                )
-                st.download_button(
-                    label=f"⬇️ Download {out_name_1}.xlsx",
-                    data=out_buf.getvalue(),
-                    file_name=f"{out_name_1}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True
-                )
-            except Exception as e:
-                st.error(f"Terjadi kesalahan saat penggabungan: {e}")
-                st.code(traceback.format_exc())
-
-with tab2:
-    st.subheader("2️⃣ Proses 2 Sheet: `... RMB` & `... RMB SIMPLE` (Template Final)")
-    st.write(
-        "Pilih sumber file gabungan: bisa langsung dari **Tahap 1**, "
-        "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu."
-    )
-
-    sumber_t2 = st.radio(
-        "Sumber File Gabungan:",
-        ["Upload manual (.xlsx)", "Gunakan hasil Tahap 1 (otomatis)"],
-        horizontal=True,
-        key="sumber_t2_radio"
-    )
-
-    gabung_bytes = None
-    gabung_name = None
-
-    if sumber_t2 == "Gunakan hasil Tahap 1 (otomatis)":
-        if "hasil_gabung_bytes" in st.session_state:
-            gabung_bytes = st.session_state["hasil_gabung_bytes"]
-            gabung_name = st.session_state["hasil_gabung_name"]
-            st.info(f"File dari Tahap 1 siap diproses: **{gabung_name}**")
-        else:
-            st.warning("Belum ada hasil dari Tahap 1. Silakan jalankan **Tahap 1** dulu atau pilih **Upload manual (.xlsx)**.")
-    else:
-        up_gabung = st.file_uploader(
-            "Upload file gabungan yang sudah diedit (.xlsx)",
-            type=["xlsx"],
-            key="up_gabung_t2"
-        )
-        if up_gabung:
-            gabung_bytes = up_gabung.getvalue()
-            gabung_name = up_gabung.name
-            st.info(f"File manual siap diproses: **{gabung_name}**")
-
-    if st.button("✨ Buat 2 Sheet (RMB & RMB SIMPLE)", type="primary", use_container_width=True):
-        if not gabung_bytes:
-            st.warning("File gabungan belum tersedia. Silakan upload manual atau jalankan Tahap 1 terlebih dahulu.")
-        else:
-            try:
-                with st.spinner("Membuat sheet RMB & RMB SIMPLE sesuai template final..."):
-                    out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
-
-                st.success(
-                    f"✅ 2 Sheet berhasil dibuat dari `{stats['source_sheet']}`:\n"
-                    f"- **`{stats['rmb_sheet']}`** (Picture C: **{stats['images_c']}**, AD: **{stats['images_ad']}**)\n"
-                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AG: **{stats['images_ag']}** | VO SGS terisi: **{stats['vo_filled']}** baris)"
-                )
-                if stats["conflicts"]:
-                    st.warning(
-                        "⚠️ Ditemukan kelompok dengan **Nama Simple / Short name sama tetapi harga berbeda** "
-                        "(merge dipisahkan otomatis per harga untuk konfirmasi):\n\n"
-                        + "\n".join(f"- {c}" for c in stats["conflicts"])
-                    )
-                st.download_button(
-                    label=f"⬇️ Download {gabung_name}",
-                    data=out_final.getvalue(),
-                    file_name=gabung_name,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True
-                )
-            except Exception as e:
-                st.error(f"Terjadi kesalahan pada Tahap 2: {e}")
-                st.code(traceback.format_exc())
