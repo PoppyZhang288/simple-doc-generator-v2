@@ -667,7 +667,6 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     s_AG = column_index_from_string("AG")
     s_AH = column_index_from_string("AH")
 
-    vo_filled = 0
     for r in range(data_start, data_end_src + 1):
         m = row_meta[r]
         if m["nama_simple"] != "":
@@ -688,12 +687,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         else:
             ws_smp.cell(r, s_Y).value = f"=ROUND(W{r}*47.5%,2)"
         ws_smp.cell(r, s_AA).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
-        vo_am = get_col_val_merged_safe(ws_smp, r, "AM")
-        if vo_am not in (None, ""):
-            ws_smp.cell(r, s_AH).value = str(vo_am).strip()
-            vo_filled += 1
-        else:
-            ws_smp.cell(r, s_AH).value = ""
+        ws_smp.cell(r, s_AH).value = str(m["vo_sgs"]).strip() if m["vo_sgs"] not in (None, "") else ""
 
     simple_conflicts = []
     merge_follow_f = [s_C, s_D, s_E, s_F, s_G, s_H, s_I, s_K, s_U, s_Y, s_Z]
@@ -774,6 +768,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     wb.save(out_buf)
     out_buf.seek(0)
 
+    vo_filled = sum(1 for r in range(data_start, data_end_src + 1) if row_meta[r]["vo_sgs"] not in (None, ""))
     stats = {
         "source_sheet": src_sheet_name,
         "rmb_sheet": rmb_name,
