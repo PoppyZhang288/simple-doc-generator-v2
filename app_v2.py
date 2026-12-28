@@ -332,9 +332,10 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
     2. Di dalam setiap kelompok, baris dengan keterangan 'penggabungan ikut ini' di kolom AI
        ditempatkan pada posisi pertama sebagai baris utama.
     3. Urutkan per kelompok berdasarkan:
-       - Barang SGS (kolom AD terisi di baris mana pun dalam kelompok) paling atas
-       - Container Product Sequence (kolom Y) dari baris utama kelompok
-       - No Urut terkecil hingga terbesar
+       - Barang SGS (kolom AD pada sheet sumber / AM pada sheet RMB SIMPLE) wajib paling atas,
+         TANPA mengikuti kategori Container Product Sequence (prioritas seq_rank = 0).
+       - Untuk non-SGS: Container Product Sequence (kolom Y) dari baris utama kelompok.
+       - No Urut terkecil hingga terbesar.
     Mengembalikan: (new_images, group_ranges) dimana group_ranges = list of (start_row, end_row, label)
     """
     if data_end < data_start:
@@ -401,7 +402,8 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
         anchor_row = items_sorted[0]
 
         group_has_sgs = 0 if any(x["is_sgs"] == 0 for x in items_sorted) else 1
-        group_seq_rank = get_container_seq_rank(anchor_row["seq_val"])
+        # Untuk kelompok SGS, abaikan Container Product Sequence (seq_rank = 0)
+        group_seq_rank = 0 if group_has_sgs == 0 else get_container_seq_rank(anchor_row["seq_val"])
         group_no_urut_key = anchor_row["no_urut_key"]
         group_orig_first = min(x["orig_row"] for x in items_sorted)
 
@@ -804,7 +806,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         (26, "Total Amount RMB"),  # Z
         (27, "Marks&No"),          # AA
         (33, "Picture"),           # AG
-        (34, "Nomor VO SGS"),      # AH
+        (34, "Supp Code"),         # AH
     ]
     for col_idx, header_title in insert_simple:
         ws_smp.insert_cols(col_idx)
@@ -845,7 +847,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     s_AG = column_index_from_string("AG")
     s_AH = column_index_from_string("AH")
 
-    vo_filled = 0
+    supp_filled = 0
     for r in range(data_start, data_end_src + 1):
         m = row_meta[r]
         if m["nama_simple"] != "":
@@ -866,10 +868,12 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         else:
             ws_smp.cell(r, s_Y).value = f"=ROUND(W{r}*47.5%,2)"
         ws_smp.cell(r, s_AA).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
-        vo_am = get_col_val_merged_safe(ws_smp, r, "AM")
-        if vo_am not in (None, ""):
-            ws_smp.cell(r, s_AH).value = str(vo_am).strip()
-            vo_filled += 1
+
+        # AH (Supp Code): ambil dari kolom E pada sheet RMB
+        supp_e = ws_rmb.cell(r, c_E).value
+        if supp_e not in (None, ""):
+            ws_smp.cell(r, s_AH).value = supp_e
+            supp_filled += 1
         else:
             ws_smp.cell(r, s_AH).value = ""
 
@@ -892,24 +896,24 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
             ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_r})"
             ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*T{sub_r}"
 
-    # Merge vertikal Nomor VO SGS (AH) jika sama dan berurutan
+    # Merge vertikal Supp Code (AH) jika sama dan berurutan
     r = data_start
     while r <= data_end_src:
-        vo_val = ws_smp.cell(r, s_AH).value
-        vo_str = str(vo_val).strip() if vo_val is not None else ""
-        if not vo_str:
+        sc_val = ws_smp.cell(r, s_AH).value
+        sc_str = str(sc_val).strip() if sc_val is not None else ""
+        if not sc_str:
             r += 1
             continue
-        vo_end = r
-        while vo_end + 1 <= data_end_src:
-            nxt_vo = ws_smp.cell(vo_end + 1, s_AH).value
-            if (str(nxt_vo).strip() if nxt_vo is not None else "") == vo_str:
-                vo_end += 1
+        sc_end = r
+        while sc_end + 1 <= data_end_src:
+            nxt_sc = ws_smp.cell(sc_end + 1, s_AH).value
+            if (str(nxt_sc).strip() if nxt_sc is not None else "") == sc_str:
+                sc_end += 1
             else:
                 break
-        if vo_end > r:
-            ws_smp.merge_cells(start_row=r, start_column=s_AH, end_row=vo_end, end_column=s_AH)
-        r = vo_end + 1
+        if sc_end > r:
+            ws_smp.merge_cells(start_row=r, start_column=s_AH, end_row=sc_end, end_column=s_AH)
+        r = sc_end + 1
 
     col_AG_0 = s_AG - 1
     pic_ag = 0
@@ -937,7 +941,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         "images_c": sum(1 for im in sorted_images_smp if hasattr(im["anchor"], "_from") and im["anchor"]._from.col == col_C_0),
         "images_ad": pic_ad,
         "images_ag": pic_ag,
-        "vo_filled": vo_filled,
+        "supp_filled": supp_filled,
         "conflicts": rmb_conflicts + simple_conflicts,
     }
     return out_buf, stats
@@ -1024,7 +1028,7 @@ with tab2:
         "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu. "
         "Pengelompokan, pengurutan, & merge otomatis mengikuti **Validasi 7.2–7.3** "
         "(`No Urut` kolom `AH`, baris utama `'penggabungan ikut ini'` kolom `AI`, "
-        "barang **SGS** paling atas, lalu `Container product sequence` kolom `Y`)."
+        "barang **SGS** paling atas tanpa mengikuti `Container product sequence`, lalu urutan kolom `Y`)."
     )
 
     sumber_t2 = st.radio(
@@ -1066,7 +1070,7 @@ with tab2:
                 st.success(
                     f"✅ 2 Sheet berhasil dibuat dari `{stats['source_sheet']}`:\n"
                     f"- **`{stats['rmb_sheet']}`** (Picture C: **{stats['images_c']}**, AD: **{stats['images_ad']}**)\n"
-                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AG: **{stats['images_ag']}** | VO SGS terisi: **{stats['vo_filled']}** baris)"
+                    f"- **`{stats['simple_sheet']}`** (Picture C: **{stats['images_c']}**, AG: **{stats['images_ag']}** | Supp Code AH terisi: **{stats['supp_filled']}** baris)"
                 )
                 if stats["conflicts"]:
                     st.warning(
