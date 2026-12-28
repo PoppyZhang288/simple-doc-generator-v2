@@ -335,9 +335,10 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
        - Barang SGS (kolom AD terisi di baris mana pun dalam kelompok) paling atas
        - Container Product Sequence (kolom Y) dari baris utama kelompok
        - No Urut terkecil hingga terbesar
+    Mengembalikan: (new_images, group_ranges) dimana group_ranges = list of (start_row, end_row, label)
     """
     if data_end < data_start:
-        return cached_images
+        return cached_images, []
 
     effective_max_col = min(ws_target.max_column, 50)
     groups = {}
@@ -382,6 +383,7 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
             "is_primary": is_primary,
             "seq_val": seq_val,
             "no_urut_key": no_urut_key,
+            "no_urut_label": str(no_urut_val).strip() if no_urut_val not in (None, "") else "",
             "cells": cells_data,
             "height": row_height,
         }
@@ -405,35 +407,42 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
 
         sorted_groups.append({
             "sort_key": (group_has_sgs, group_seq_rank, group_no_urut_key, group_orig_first),
+            "label": anchor_row["no_urut_label"],
             "items": items_sorted,
         })
 
     sorted_groups.sort(key=lambda g: g["sort_key"])
-    rows_sorted = [item for g in sorted_groups for item in g["items"]]
 
     row_map = {}
-    for idx, item in enumerate(rows_sorted):
-        dst_r = data_start + idx
-        orig_r = item["orig_row"]
-        row_map[orig_r] = dst_r
-        row_offset = dst_r - orig_r
+    group_ranges = []
+    dst_r = data_start
 
-        if item["height"] is not None:
-            ws_target.row_dimensions[dst_r].height = item["height"]
+    for g in sorted_groups:
+        g_start = dst_r
+        for item in g["items"]:
+            orig_r = item["orig_row"]
+            row_map[orig_r] = dst_r
+            row_offset = dst_r - orig_r
 
-        for c_idx, cd in enumerate(item["cells"], start=1):
-            dst_cell = ws_target.cell(dst_r, c_idx)
-            val = cd["value"]
-            if isinstance(val, str) and val.startswith("="):
-                val = shift_formula_rows(val, row_offset)
-            dst_cell.value = val
-            if cd["has_style"]:
-                dst_cell.font = cd["font"]
-                dst_cell.fill = cd["fill"]
-                dst_cell.border = cd["border"]
-                dst_cell.alignment = cd["alignment"]
-                dst_cell.number_format = cd["number_format"]
-                dst_cell.protection = cd["protection"]
+            if item["height"] is not None:
+                ws_target.row_dimensions[dst_r].height = item["height"]
+
+            for c_idx, cd in enumerate(item["cells"], start=1):
+                dst_cell = ws_target.cell(dst_r, c_idx)
+                val = cd["value"]
+                if isinstance(val, str) and val.startswith("="):
+                    val = shift_formula_rows(val, row_offset)
+                dst_cell.value = val
+                if cd["has_style"]:
+                    dst_cell.font = cd["font"]
+                    dst_cell.fill = cd["fill"]
+                    dst_cell.border = cd["border"]
+                    dst_cell.alignment = cd["alignment"]
+                    dst_cell.number_format = cd["number_format"]
+                    dst_cell.protection = cd["protection"]
+            dst_r += 1
+        g_end = dst_r - 1
+        group_ranges.append((g_start, g_end, g["label"]))
 
     new_images = []
     for img_info in cached_images:
@@ -453,7 +462,7 @@ def sort_sheet_data_rows(ws_target, data_start, data_end, cached_images):
             "height": img_info["height"],
             "anchor": anchor,
         })
-    return new_images
+    return new_images, group_ranges
 
 
 # ==========================================
@@ -688,10 +697,10 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     # ------------------------------------------
     ws_rmb = wb.create_sheet(title=rmb_name)
     copy_sheet_exact(ws_src, ws_rmb, cached_images)
-    sorted_images = sort_sheet_data_rows(ws_rmb, data_start, data_end_src, cached_images)
+    sorted_images, rmb_groups = sort_sheet_data_rows(ws_rmb, data_start, data_end_src, cached_images)
     ws_rmb._images = [build_image_from_cache(im, row_offset=0, col_offset=0) for im in sorted_images]
 
-    # Ambil row_meta dari ws_rmb yang SUDAH diurutkan
+    # Ambil row_meta dari ws_rmb yang SUDAH dikelompokkan & diurutkan
     row_meta = {}
     for r in range(data_start, data_end_src + 1):
         val_z = get_col_val_merged_safe(ws_rmb, r, "Z")    # Simple Doc
@@ -750,44 +759,21 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         ws_rmb.cell(r, c_X).value = f'=CONCATENATE(" COMSTAR ",A{r}," BOX NO ",B{r})'
         ws_rmb.cell(r, c_AE).value = ws_rmb.cell(r, c_E).value
 
+    # Validasi 7.2: Merge langsung mengikuti kelompok No Urut (baris utama di posisi pertama)
     rmb_conflicts = []
-    r = data_start
-    while r <= data_end_src:
-        sn = ws_rmb.cell(r, c_F).value
-        sn_str = str(sn).strip() if sn is not None else ""
-        if not sn_str:
-            ws_rmb.cell(r, c_W).value = f"=V{r}*S{r}"
-            r += 1
-            continue
-
-        end_sn = r
-        while end_sn + 1 <= data_end_src:
-            nxt = ws_rmb.cell(end_sn + 1, c_F).value
-            if (str(nxt).strip() if nxt is not None else "") == sn_str:
-                end_sn += 1
-            else:
-                break
-
-        prices = {str(ws_rmb.cell(rr, c_V).value).strip() for rr in range(r, end_sn + 1)}
-        if len(prices) > 1:
-            rmb_conflicts.append(f"[RMB] Baris {r}–{end_sn} ({sn_str}): harga berbeda {sorted(prices)}")
-
-        sub_r = r
-        while sub_r <= end_sn:
-            sub_p = str(ws_rmb.cell(sub_r, c_V).value).strip()
-            sub_end = sub_r
-            while sub_end + 1 <= end_sn and str(ws_rmb.cell(sub_end + 1, c_V).value).strip() == sub_p:
-                sub_end += 1
-
-            if sub_end > sub_r:
-                ws_rmb.merge_cells(start_row=sub_r, start_column=c_F, end_row=sub_end, end_column=c_F)
-                ws_rmb.merge_cells(start_row=sub_r, start_column=c_V, end_row=sub_end, end_column=c_V)
-                ws_rmb.merge_cells(start_row=sub_r, start_column=c_W, end_row=sub_end, end_column=c_W)
-                ws_rmb.cell(sub_r, c_W).value = f"=V{sub_r}*SUM(S{sub_r}:S{sub_end})"
-            else:
-                ws_rmb.cell(sub_r, c_W).value = f"=V{sub_r}*S{sub_r}"
-            sub_r = sub_end + 1
-        r = end_sn + 1
+    for sub_r, sub_end, label in rmb_groups:
+        if sub_end > sub_r:
+            prices = {str(ws_rmb.cell(rr, c_V).value).strip() for rr in range(sub_r, sub_end + 1)}
+            if len(prices) > 1:
+                rmb_conflicts.append(
+                    f"[RMB] No Urut {label} (baris {sub_r}–{sub_end}): harga berbeda {sorted(prices)}"
+                )
+            ws_rmb.merge_cells(start_row=sub_r, start_column=c_F, end_row=sub_end, end_column=c_F)
+            ws_rmb.merge_cells(start_row=sub_r, start_column=c_V, end_row=sub_end, end_column=c_V)
+            ws_rmb.merge_cells(start_row=sub_r, start_column=c_W, end_row=sub_end, end_column=c_W)
+            ws_rmb.cell(sub_r, c_W).value = f"=V{sub_r}*SUM(S{sub_r}:S{sub_end})"
+        else:
+            ws_rmb.cell(sub_r, c_W).value = f"=V{sub_r}*S{sub_r}"
 
     col_AD_0 = c_AD - 1
     pic_ad = 0
@@ -806,7 +792,7 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
     # ------------------------------------------
     ws_smp = wb.create_sheet(title=simple_name)
     copy_sheet_exact(ws_src, ws_smp, cached_images)
-    sorted_images_smp = sort_sheet_data_rows(ws_smp, data_start, data_end_src, cached_images)
+    sorted_images_smp, smp_groups = sort_sheet_data_rows(ws_smp, data_start, data_end_src, cached_images)
     ws_smp._images = [build_image_from_cache(im, row_offset=0, col_offset=0) for im in sorted_images_smp]
 
     insert_simple = [
@@ -887,47 +873,24 @@ def build_two_rmb_sheets_workbook(gabung_bytes):
         else:
             ws_smp.cell(r, s_AH).value = ""
 
+    # Validasi 7.2: Merge langsung mengikuti kelompok No Urut (C, D, E, F, G, H, I, K, U, Y, Z)
+    # Baris utama ('penggabungan ikut ini') berada di sub_r (posisi pertama kelompok).
     simple_conflicts = []
     merge_follow_f = [s_C, s_D, s_E, s_F, s_G, s_H, s_I, s_K, s_U, s_Y, s_Z]
-    r = data_start
-    while r <= data_end_src:
-        nv = ws_smp.cell(r, s_F).value
-        nv_str = str(nv).strip() if nv is not None else ""
-        if not nv_str:
-            ws_smp.cell(r, s_U).value = f"=T{r}"
-            ws_smp.cell(r, s_Z).value = f"=Y{r}*T{r}"
-            r += 1
-            continue
-
-        end_nv = r
-        while end_nv + 1 <= data_end_src:
-            nxt = ws_smp.cell(end_nv + 1, s_F).value
-            if (str(nxt).strip() if nxt is not None else "") == nv_str:
-                end_nv += 1
-            else:
-                break
-
-        prices = {str(ws_smp.cell(rr, s_Y).value).strip() for rr in range(r, end_nv + 1)}
-        if len(prices) > 1:
-            simple_conflicts.append(f"[RMB SIMPLE] Baris {r}–{end_nv} ({nv_str}): harga berbeda {sorted(prices)}")
-
-        sub_r = r
-        while sub_r <= end_nv:
-            sub_p = str(ws_smp.cell(sub_r, s_Y).value).strip()
-            sub_end = sub_r
-            while sub_end + 1 <= end_nv and str(ws_smp.cell(sub_end + 1, s_Y).value).strip() == sub_p:
-                sub_end += 1
-
-            if sub_end > sub_r:
-                for col_m in merge_follow_f:
-                    ws_smp.merge_cells(start_row=sub_r, start_column=col_m, end_row=sub_end, end_column=col_m)
-                ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_end})"
-                ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*SUM(T{sub_r}:T{sub_end})"
-            else:
-                ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_r})"
-                ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*T{sub_r}"
-            sub_r = sub_end + 1
-        r = end_nv + 1
+    for sub_r, sub_end, label in smp_groups:
+        if sub_end > sub_r:
+            prices = {str(ws_smp.cell(rr, s_Y).value).strip() for rr in range(sub_r, sub_end + 1)}
+            if len(prices) > 1:
+                simple_conflicts.append(
+                    f"[RMB SIMPLE] No Urut {label} (baris {sub_r}–{sub_end}): harga berbeda {sorted(prices)}"
+                )
+            for col_m in merge_follow_f:
+                ws_smp.merge_cells(start_row=sub_r, start_column=col_m, end_row=sub_end, end_column=col_m)
+            ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_end})"
+            ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*SUM(T{sub_r}:T{sub_end})"
+        else:
+            ws_smp.cell(sub_r, s_U).value = f"=SUM(T{sub_r}:T{sub_r})"
+            ws_smp.cell(sub_r, s_Z).value = f"=Y{sub_r}*T{sub_r}"
 
     # Merge vertikal Nomor VO SGS (AH) jika sama dan berurutan
     r = data_start
@@ -1059,7 +1022,7 @@ with tab2:
     st.write(
         "Pilih sumber file gabungan: bisa langsung dari **Tahap 1**, "
         "atau **upload manual** jika file hasil gabungan sudah diedit terlebih dahulu. "
-        "Pengelompokan & pengurutan otomatis mengikuti **Validasi 7.2–7.3** "
+        "Pengelompokan, pengurutan, & merge otomatis mengikuti **Validasi 7.2–7.3** "
         "(`No Urut` kolom `AH`, baris utama `'penggabungan ikut ini'` kolom `AI`, "
         "barang **SGS** paling atas, lalu `Container product sequence` kolom `Y`)."
     )
@@ -1097,7 +1060,7 @@ with tab2:
             st.warning("File gabungan belum tersedia. Silakan upload manual atau jalankan Tahap 1 terlebih dahulu.")
         else:
             try:
-                with st.spinner("Mengelompokkan & mengurutkan baris (Validasi 7.2–7.3) lalu membuat sheet RMB & RMB SIMPLE..."):
+                with st.spinner("Mengelompokkan, mengurutkan & merge baris (Validasi 7.2–7.3) lalu membuat sheet RMB & RMB SIMPLE..."):
                     out_final, stats = build_two_rmb_sheets_workbook(gabung_bytes)
 
                 st.success(
@@ -1107,8 +1070,8 @@ with tab2:
                 )
                 if stats["conflicts"]:
                     st.warning(
-                        "⚠️ Ditemukan kelompok dengan **Nama Simple / Short name sama tetapi harga berbeda** "
-                        "(merge dipisahkan otomatis per harga untuk konfirmasi):\n\n"
+                        "⚠️ Ditemukan kelompok dengan **No Urut sama tetapi harga berbeda** "
+                        "(tetap di-merge dalam satu kelompok untuk konfirmasi):\n\n"
                         + "\n".join(f"- {c}" for c in stats["conflicts"])
                     )
                 st.download_button(
