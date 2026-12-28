@@ -34,6 +34,8 @@ def extract_images_data(ws):
     extracted = []
     for img in getattr(ws, "_images", []):
         img_bytes = img._data()
+        # Reset stream gambar asli agar tidak tertutup saat wb.save()
+        img.ref = io.BytesIO(img_bytes)
         anchor_copy = copy.deepcopy(img.anchor)
         extracted.append({
             "bytes": img_bytes,
