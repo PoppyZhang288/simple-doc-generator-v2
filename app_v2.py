@@ -269,84 +269,6 @@ def find_last_yellow_row(ws, start_row):
     return last_y
 
 
-def append_container_totals_after_yellow(ws_target, wb, src_sheet_name, rmb_name, simple_name, insert_positions, start_after_row):
-    """
-    Mengambil baris total dari masing-masing sheet container asli (mis. PIPL货运专用A, PIPL货运专用B),
-    menaruhnya tepat di bawah baris kuning paling bawah (TANPA border & berupa angka statis tanpa rumus),
-    lalu membuat 1 baris total akhir =SUM(...) (bold, tanpa border).
-    """
-    container_sheets = []
-    prefix_upper = TARGET_MERGE_SHEET.upper()
-    excluded = {src_sheet_name, rmb_name, simple_name}
-    for s_name in wb.sheetnames:
-        if s_name in excluded:
-            continue
-        if s_name.upper().startswith(prefix_upper) and "RMB" not in s_name.upper():
-            container_sheets.append(s_name)
-
-    if not container_sheets:
-        return
-
-    last_y = find_last_yellow_row(ws_target, start_after_row)
-    insert_start_row = (last_y + 1) if last_y else (ws_target.max_row + 1)
-
-    bold_font = Font(bold=True)
-    center_align = Alignment(horizontal="center", vertical="center")
-    no_border = Border()
-
-    sum_cols_new = set()
-    first_data_row = insert_start_row
-    cur_row = insert_start_row
-
-    for s_name in container_sheets:
-        ws_c = wb[s_name]
-        t_row_c = find_total_row(ws_c)
-        if not t_row_c:
-            continue
-        data_end_c = t_row_c - 1
-
-        for old_c in range(1, ws_c.max_column + 1):
-            val = ws_c.cell(t_row_c, old_c).value
-            is_sum_col = (isinstance(val, str) and val.strip().upper().startswith("=SUM(")) or isinstance(val, (int, float))
-            if not is_sum_col:
-                continue
-
-            col_total = 0.0
-            has_num = False
-            if isinstance(val, (int, float)):
-                col_total = val
-                has_num = True
-            else:
-                for rr in range(3, data_end_c + 1):
-                    v_item = ws_c.cell(rr, old_c).value
-                    if isinstance(v_item, (int, float)):
-                        col_total += v_item
-                        has_num = True
-
-            new_c = map_col_after_inserts(old_c, insert_positions)
-            dst_cell = ws_target.cell(cur_row, new_c)
-            # Hanya tulis angka langsung (manual/statis), tanpa rumus
-            dst_cell.value = col_total if has_num else None
-            dst_cell.number_format = ws_c.cell(t_row_c, old_c).number_format
-            dst_cell.alignment = copy.copy(center_align)
-            dst_cell.border = copy.copy(no_border)
-            sum_cols_new.add(new_c)
-
-        cur_row += 1
-
-    last_container_row = cur_row - 1
-    if last_container_row >= first_data_row and sum_cols_new:
-        total_row_idx = cur_row
-        for new_c in sorted(sum_cols_new):
-            col_ltr = get_column_letter(new_c)
-            t_cell = ws_target.cell(total_row_idx, new_c)
-            t_cell.value = f"=SUM({col_ltr}{first_data_row}:{col_ltr}{last_container_row})"
-            t_cell.font = copy.copy(bold_font)
-            t_cell.alignment = copy.copy(center_align)
-            t_cell.border = copy.copy(no_border)
-            t_cell.number_format = ws_target.cell(first_data_row, new_c).number_format
-
-
 # ==========================================
 # TAHAP 1: PENGGABUNGAN FILE A, B, C, ...
 # (HANYA SHEET PIPL货运专用 YANG DIGABUNG)
@@ -365,15 +287,19 @@ def build_combined_ab_workbook(container_files):
     default_ws = wb_out.active
 
     sheets_to_merge = []
+    container_total_vals = []
     suffixes = []
     copied_other_count = 0
 
     for suffix, _, f in file_items:
-        wb_src = openpyxl.load_workbook(io.BytesIO(f.getvalue()), data_only=False)
+        raw_bytes = f.getvalue()
+        wb_src = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=False)
+        wb_val = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
         suffixes.append(suffix)
 
         for s_name in wb_src.sheetnames:
             ws_src = wb_src[s_name]
+            ws_val = wb_val[s_name]
             cached_images = extract_images_data(ws_src)
             base_clean = s_name.strip()
 
@@ -383,6 +309,19 @@ def build_combined_ab_workbook(container_files):
 
             if base_clean.upper() == TARGET_MERGE_SHEET.upper():
                 sheets_to_merge.append((f.name, suffix, base_clean, ws_src, cached_images))
+                t_row_c = find_total_row(ws_src)
+                if t_row_c:
+                    row_vals = {}
+                    for c in range(1, ws_src.max_column + 1):
+                        f_val = ws_src.cell(t_row_c, c).value
+                        is_sum_col = (
+                            isinstance(f_val, str) and f_val.strip().upper().startswith("=SUM(")
+                        ) or isinstance(f_val, (int, float))
+                        if is_sum_col:
+                            v_cached = ws_val.cell(t_row_c, c).value
+                            if isinstance(v_cached, (int, float)):
+                                row_vals[c] = (v_cached, ws_src.cell(t_row_c, c).number_format)
+                    container_total_vals.append(row_vals)
             else:
                 copied_other_count += 1
 
@@ -482,10 +421,36 @@ def build_combined_ab_workbook(container_files):
                 copy_cell_exact(ws_src.cell(r, c), ws_ab.cell(dst_row, c))
             dst_row += 1
 
-    # Rekap total sheet A, B, ... (angka statis tanpa rumus & tanpa border) + baris =SUM bold
-    append_container_totals_after_yellow(
-        ws_ab, wb_out, combined_title, "", "", [], last_data_row + 1
-    )
+    # Tulis rekap nilai angka murni dari sheet A, B, ... (tanpa border & tanpa rumus) + baris =SUM bold
+    last_y = find_last_yellow_row(ws_ab, last_data_row + 1)
+    insert_start_row = (last_y + 1) if last_y else (ws_ab.max_row + 1)
+    bold_font = Font(bold=True)
+    center_align = Alignment(horizontal="center", vertical="center")
+    no_border = Border()
+
+    sum_cols = set()
+    cur_row = insert_start_row
+    for row_vals in container_total_vals:
+        for c_idx, (num_val, num_fmt) in row_vals.items():
+            dst_cell = ws_ab.cell(cur_row, c_idx)
+            dst_cell.value = num_val
+            dst_cell.number_format = num_fmt
+            dst_cell.alignment = copy.copy(center_align)
+            dst_cell.border = copy.copy(no_border)
+            sum_cols.add(c_idx)
+        cur_row += 1
+
+    last_container_row = cur_row - 1
+    if last_container_row >= insert_start_row and sum_cols:
+        total_row_idx = cur_row
+        for c_idx in sorted(sum_cols):
+            col_ltr = get_column_letter(c_idx)
+            t_cell = ws_ab.cell(total_row_idx, c_idx)
+            t_cell.value = f"=SUM({col_ltr}{insert_start_row}:{col_ltr}{last_container_row})"
+            t_cell.font = copy.copy(bold_font)
+            t_cell.alignment = copy.copy(center_align)
+            t_cell.border = copy.copy(no_border)
+            t_cell.number_format = ws_ab.cell(insert_start_row, c_idx).number_format
 
     wb_out.remove(default_ws)
 
