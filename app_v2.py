@@ -681,7 +681,7 @@ with tab1:
     st.write(
         "Walaupun file memiliki banyak sheet (`SUMMARY总表`, `stuff position打印清单`, `装柜位置`, "
         "`photo of red position+seal`, `pi`), **yang digabungkan hanya sheet `PIPL货运专用`**. "
-        "Deteksi baris bawah otomatis membaca rumus **`=SUM(`** (meski tanpa teks `"TOTAL"`), "
+        "Deteksi baris bawah otomatis membaca rumus **`=SUM(`** (meski tanpa teks 'TOTAL'), "
         "dan baris kosong otomatis dilewati agar data A → B → C menyambung rapat."
     )
 
